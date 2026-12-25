@@ -23,6 +23,75 @@ urlpatterns = [
         views.aerial_georeference_interface,
         name="aerial_georeference_interface",
     ),
+    # Image of the Day queue (staff)
+    path(
+        "featured-image/queue/", views.featured_image_queue, name="featured_image_queue"
+    ),
+    path(
+        "featured-image/<int:pk>/edit/",
+        views.featured_image_edit,
+        name="featured_image_edit",
+    ),
+    path(
+        "featured-image/<int:pk>/delete/",
+        views.featured_image_delete,
+        name="featured_image_delete",
+    ),
+    path(
+        "featured-image/users/autocomplete/",
+        views.user_autocomplete,
+        name="featured_image_user_autocomplete",
+    ),
+    # Validation queue (staff)
+    path("validation-queue/", views.validation_queue, name="validation_queue"),
+    # Duplicate image pair review (staff)
+    path(
+        "duplicate-pairs/",
+        views.duplicate_image_pairs,
+        name="duplicate_image_pairs",
+    ),
+    path(
+        "duplicate-pairs/<uuid:pair_uuid>/",
+        views.duplicate_pair_detail,
+        name="duplicate_pair_detail",
+    ),
+    path(
+        "duplicate-pairs/<uuid:pair_uuid>/resolve/",
+        views.resolve_duplicate_pair,
+        name="resolve_duplicate_pair",
+    ),
+    path(
+        "duplicate-pairs/<uuid:pair_uuid>/dismiss/",
+        views.dismiss_duplicate_pair,
+        name="dismiss_duplicate_pair",
+    ),
+    path(
+        "duplicate-pairs/<uuid:pair_uuid>/restore/",
+        views.restore_duplicate_pair,
+        name="restore_duplicate_pair",
+    ),
+    # Staged import (PreCollection) review (staff)
+    path("precollections/", views.precollection_list, name="precollection_list"),
+    path(
+        "precollections/<int:pk>/reserve/",
+        views.precollection_reserve,
+        name="precollection_reserve",
+    ),
+    path(
+        "precollections/batches/<uuid:batch_uuid>/",
+        views.precollection_batch_review,
+        name="precollection_batch_review",
+    ),
+    path(
+        "precollections/batches/<uuid:batch_uuid>/submit/",
+        views.precollection_batch_submit,
+        name="precollection_batch_submit",
+    ),
+    path(
+        "precollections/batches/<uuid:batch_uuid>/release/",
+        views.precollection_batch_release,
+        name="precollection_batch_release",
+    ),
     # List and detail views
     path("", views.image_list, name="image_list"),
     path("stats/", views.image_stats, name="image_stats"),
@@ -73,6 +142,32 @@ urlpatterns = [
         views.mark_aerial,
         name="mark_aerial",
     ),
+    # Bulk image management (staff only)
+    path(
+        "api/v1/bulk/from-above/",
+        views.bulk_mark_aerial,
+        name="bulk_mark_aerial",
+    ),
+    path(
+        "api/v1/bulk/will-not-georef/",
+        views.bulk_mark_will_not_georef,
+        name="bulk_mark_will_not_georef",
+    ),
+    path(
+        "api/v1/bulk/region/",
+        views.bulk_set_region,
+        name="bulk_set_region",
+    ),
+    path(
+        "api/v1/bulk/region/preview/",
+        views.bulk_region_preview,
+        name="bulk_region_preview",
+    ),
+    path(
+        "<int:image_id>/queue-featured-image/",
+        views.queue_featured_image,
+        name="queue_featured_image",
+    ),
     path("admin/label-scales/", views.label_scales, name="label_scales"),
     path("admin/update-scale/", views.update_image_scale, name="update_image_scale"),
     # Public API endpoints
@@ -93,14 +188,25 @@ urlpatterns = [
         views.vector_tiles_endpoint,
         name="vector_tiles",
     ),
+    path(
+        "api/v1/tiles/v<int:v>/bounds.json",
+        views.vector_tiles_bounds_endpoint,
+        name="vector_tiles_bounds",
+    ),
     # Third-party tile consumers likely won't use our cache-busting versioning:
     path(
         "api/v1/tiles/<int:z>/<int:x>/<int:y>.mvt",
         views.vector_tiles_endpoint,
         name="vector_tiles_unversioned",
     ),
+    path(
+        "api/v1/collections/autocomplete/",
+        views.collection_autocomplete,
+        name="collection_autocomplete",
+    ),
     path("api/v1/search/", views.semantic_search, name="semantic_search"),
     path("api/v1/search/text/", views.text_search, name="text_search"),
+    path("api/v1/search/in-view/", views.in_view_search, name="in_view_search"),
     path(
         "api/v1/search/reverse/",
         views.reverse_image_search,

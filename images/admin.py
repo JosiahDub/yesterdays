@@ -1,13 +1,20 @@
 import json
 
 from django import forms
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.contrib.auth.models import User
+from django.db import transaction
 from django.http import HttpResponseRedirect, JsonResponse
 from django.shortcuts import get_object_or_404, render
+from django.template.loader import render_to_string
 from django.urls import path, reverse
+from django.utils import timezone
 from django.utils.html import format_html
 
+from activity.models import CollectionIntroduction
+from yesterdays.views import HOME_SUBJECT_LABEL_LIMIT
+
+from . import importing
 from .models import (
     AerialGeoreference,
     AerialGeoreferenceValidation,
@@ -20,11 +27,14 @@ from .models import (
     License,
     PreCollection,
     PreImage,
+    RejectedPreImage,
+    ReviewBatch,
     SiteSettings,
     Source,
     SubjectMapping,
     SubjectMappingActivity,
 )
+from .tasks import process_image
 
 
 class UserDisplayNameChoiceField(forms.ModelChoiceField):
@@ -155,6 +165,7 @@ class SourceAdmin(admin.ModelAdmin):
     list_filter = ("public", "created_at")
     search_fields = ("name", "description")
     readonly_fields = ("created_at", "updated_at")
+    autocomplete_fields = ("region",)
 
     def collection_count(self, obj):
         return obj.collections.count()
@@ -175,7 +186,8 @@ class CollectionAdmin(admin.ModelAdmin):
     )
     list_filter = ("public", "source", "created_at")
     search_fields = ("name", "description", "source__name")
-    readonly_fields = ("created_at", "updated_at")
+    readonly_fields = ("created_at", "updated_at", "announce_button")
+    autocomplete_fields = ("region",)
 
     def get_urls(self):
         urls = super().get_urls()
@@ -190,8 +202,67 @@ class CollectionAdmin(admin.ModelAdmin):
                 self.admin_site.admin_view(self.update_image_label),
                 name="images_collection_update_label",
             ),
+            path(
+                "<int:collection_id>/announce/",
+                self.admin_site.admin_view(self.announce_collection),
+                name="images_collection_announce",
+            ),
         ]
         return custom_urls + urls
+
+    def announce_button(self, obj):
+        if obj is None or obj.pk is None:
+            return "Save the collection before announcing it."
+        url = reverse("admin:images_collection_announce", args=[obj.pk])
+        return format_html(
+            '<a class="button" href="{}">Announce as new collection</a>', url
+        )
+
+    announce_button.short_description = "Activity feed"
+
+    def announce_collection(self, request, collection_id):
+        collection = get_object_or_404(Collection, id=collection_id)
+        change_url = reverse("admin:images_collection_change", args=[collection.pk])
+
+        if request.method == "POST":
+            _, created = CollectionIntroduction.objects.get_or_create(
+                collection=collection,
+                defaults={"created_at": timezone.now()},
+            )
+            if created:
+                self.message_user(
+                    request,
+                    f'Announced "{collection.name}" in the activity feed.',
+                    level=messages.SUCCESS,
+                )
+            else:
+                self.message_user(
+                    request,
+                    f'"{collection.name}" had already been announced.',
+                    level=messages.WARNING,
+                )
+            return HttpResponseRedirect(change_url)
+
+        georeference_count = (
+            Georeference.objects.filter(image__collection=collection).count()
+            + AerialGeoreference.objects.filter(image__collection=collection).count()
+        )
+        context = {
+            **self.admin_site.each_context(request),
+            "title": f"Announce collection: {collection.name}",
+            "collection": collection,
+            "georeference_count": georeference_count,
+            "already_announced": CollectionIntroduction.objects.filter(
+                collection=collection
+            ).exists(),
+            "change_url": change_url,
+            "opts": self.model._meta,
+        }
+        return render(
+            request,
+            "admin/images/announce_collection_confirmation.html",
+            context,
+        )
 
     def image_count(self, obj):
         return obj.images.count()
@@ -276,229 +347,222 @@ class CollectionAdmin(admin.ModelAdmin):
 
 @admin.register(PreCollection)
 class PreCollectionAdmin(admin.ModelAdmin):
+    """Staged-import queues. Review happens on the site, not here."""
+
     list_display = (
         "name",
-        "source",
-        "complete",
-        "url",
+        "target_collection",
+        "created_by",
         "created_at",
-        "image_count",
-        "reviewed_count",
-        "label_precollection_button",
+        "uploading",
+        "awaiting_review",
+        "queued",
+        "review_link",
     )
-    list_filter = ("complete", "source", "created_at")
-    search_fields = ("name", "description", "source__name")
-    readonly_fields = ("created_at", "updated_at")
+    list_filter = ("target_collection__source",)
+    search_fields = ("name", "description", "target_collection__name")
+    autocomplete_fields = ("target_collection",)
+    readonly_fields = ("created_by", "created_at", "updated_at")
 
-    def get_urls(self):
-        urls = super().get_urls()
-        custom_urls = [
-            path(
-                "<int:precollection_id>/label/",
-                self.admin_site.admin_view(self.label_precollection),
-                name="images_precollection_label",
-            ),
-            path(
-                "<int:precollection_id>/label/update/",
-                self.admin_site.admin_view(self.update_preimage_label),
-                name="images_precollection_update_label",
-            ),
-            path(
-                "<int:precollection_id>/mark-complete/",
-                self.admin_site.admin_view(self.mark_complete),
-                name="images_precollection_mark_complete",
-            ),
-        ]
-        return custom_urls + urls
+    def get_queryset(self, request):
+        return importing.annotate_queue_counts(
+            super()
+            .get_queryset(request)
+            .select_related("target_collection", "created_by")
+        )
 
-    def image_count(self, obj):
-        return obj.images.count()
+    @admin.display(description="Uploading")
+    def uploading(self, obj):
+        return obj.uploading_count
 
-    image_count.short_description = "Images"
+    @admin.display(description="Awaiting review")
+    def awaiting_review(self, obj):
+        return obj.awaiting_review_count + obj.reserved_count
 
-    def reviewed_count(self, obj):
-        return obj.images.filter(keep__isnull=False).count()
+    @admin.display(description="Queued for import")
+    def queued(self, obj):
+        return obj.queued_count
 
-    reviewed_count.short_description = "Reviewed"
+    @admin.display(description="")
+    def review_link(self, obj):
+        return format_html('<a href="{}">Review on site</a>', obj.get_absolute_url())
 
-    def label_precollection_button(self, obj):
-        if obj.complete:
-            return format_html(
-                '<span style="color: #28a745; font-weight: bold;">✓ Complete</span>'
+    def save_model(self, request, obj, form, change):
+        if not change and obj.created_by is None:
+            obj.created_by = request.user
+        super().save_model(request, obj, form, change)
+
+    # Deleting goes through delete_pre_images so the staged files in R2 go
+    # too; cascades alone would leave them for the nightly orphan sweep.
+    def delete_model(self, request, obj):
+        with transaction.atomic():
+            importing.delete_pre_images(obj.images.all())
+            super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset):
+        with transaction.atomic():
+            importing.delete_pre_images(
+                PreImage.objects.filter(pre_collection__in=queryset)
             )
-        else:
-            url = reverse("admin:images_precollection_label", args=[obj.pk])
-            return format_html('<a class="button" href="{}">Review Images</a>', url)
-
-    label_precollection_button.short_description = "Actions"
-
-    def label_precollection(self, request, precollection_id):
-        precollection = get_object_or_404(PreCollection, id=precollection_id)
-        # Exclude images that have already been imported
-        images = precollection.images.filter(imported=False).order_by("id")
-
-        # Calculate counts
-        reviewed_count = images.filter(keep__isnull=False).count()
-        keep_count = images.filter(keep=True).count()
-        discard_count = images.filter(keep=False).count()
-
-        # Serialize image data for JavaScript
-        image_data = []
-        for image in images:
-            image_data.append(
-                {
-                    "id": image.id,
-                    "title": image.title,
-                    "permalink": image.display_permalink,
-                    "description": image.description,
-                    "date_display": image.date_display,
-                    "keep": image.keep,
-                    "absolute_url": image.get_absolute_url(),
-                }
-            )
-
-        context = {
-            "precollection": precollection,
-            "images": images,
-            "reviewed_count": reviewed_count,
-            "keep_count": keep_count,
-            "discard_count": discard_count,
-            "image_data_json": json.dumps(image_data),
-            "title": f"Review Pre-Collection: {precollection.name}",
-        }
-
-        return render(request, "admin/images/precollection_label.html", context)
-
-    def update_preimage_label(self, request, precollection_id):
-        if request.method != "POST":
-            return JsonResponse({"error": "POST required"}, status=400)
-
-        image_id = request.POST.get("image_id")
-        keep_value = request.POST.get("keep")
-
-        try:
-            image = get_object_or_404(
-                PreImage, id=image_id, collection_id=precollection_id
-            )
-
-            if keep_value == "null":
-                image.keep = None
-            elif keep_value == "true":
-                image.keep = True
-            elif keep_value == "false":
-                image.keep = False
-            else:
-                return JsonResponse({"error": "Invalid keep value"}, status=400)
-
-            image.save(update_fields=["keep"])
-
-            return JsonResponse({"success": True})
-        except Exception as e:
-            return JsonResponse({"error": str(e)}, status=400)
-
-    def mark_complete(self, request, precollection_id):
-        if request.method != "POST":
-            return JsonResponse({"error": "POST required"}, status=400)
-
-        try:
-            precollection = get_object_or_404(PreCollection, id=precollection_id)
-            precollection.complete = True
-            precollection.full_clean()  # This will trigger validation
-            precollection.save(update_fields=["complete"])
-
-            return JsonResponse({"success": True})
-        except Exception as e:
-            return JsonResponse({"error": str(e)}, status=400)
+            super().delete_queryset(request, queryset)
 
 
 @admin.register(PreImage)
 class PreImageAdmin(admin.ModelAdmin):
     list_display = (
-        "title_or_id",
-        "collection",
-        "date_display",
-        "edtf_date",
+        "title_or_uuid",
+        "pre_collection",
+        "status",
         "keep",
+        "has_error",
+        "created_at",
     )
-    list_filter = ("keep", "collection__source")
-    search_fields = ("title", "description", "collection__name")
-    readonly_fields = ("created_at", "updated_at")
-
-    def get_form(self, request, obj=None, **kwargs):
-        form = super().get_form(request, obj, **kwargs)
-        # Make nullable fields not required in admin form
-        nullable_fields = [
-            "description",
-            "creator",
-            "ref",
-            "original_date",
-            "edtf_date",
-            "keep",
-        ]
-        for field_name in nullable_fields:
-            if field_name in form.base_fields:
-                form.base_fields[field_name].required = False
-        return form
-
-    def save_model(self, request, obj, form, change):
-        # Convert empty strings to None for nullable fields
-        nullable_fields = [
-            "description",
-            "creator",
-            "ref",
-            "original_date",
-            "edtf_date",
-        ]
-        for field_name in nullable_fields:
-            if hasattr(obj, field_name) and getattr(obj, field_name) == "":
-                setattr(obj, field_name, None)
-        super().save_model(request, obj, form, change)
-
+    list_filter = ("status", "keep", "pre_collection")
+    search_fields = ("title", "description", "ref", "uuid")
+    raw_id_fields = ("batch",)
+    readonly_fields = (
+        "uuid",
+        "pre_collection",
+        "status",
+        "upload_expires_at",
+        "created_by",
+        "content_type",
+        "r2_key",
+        "permalink",
+        "thumbnail",
+        "subject_ids",
+        "batch",
+        "keep",
+        "decided_by",
+        "decided_at",
+        "promotion_error",
+        "promotion_attempts",
+        "created_at",
+        "updated_at",
+    )
     fieldsets = (
         (
-            "Basic Information",
+            "Metadata",
             {
                 "fields": (
-                    "collection",
                     "title",
                     "creator",
-                    "permalink",
                     "description",
                     "ref",
+                    "original_url",
+                    "license",
+                    "original_date",
+                    "edtf_date",
+                    "rotation",
+                    "mirror",
+                    "subject_ids",
+                    "source_point",
                 )
             },
         ),
         (
-            "License Information",
-            {"fields": ("license",)},
-        ),
-        (
-            "Date Information",
+            "Staging",
             {
-                "fields": ("original_date", "edtf_date"),
-                "description": "Leave fields blank if date information is not available",
+                "fields": (
+                    "uuid",
+                    "pre_collection",
+                    "status",
+                    "upload_expires_at",
+                    "created_by",
+                    "content_type",
+                    "r2_key",
+                    "permalink",
+                    "thumbnail",
+                )
             },
         ),
         (
             "Review",
             {
-                "fields": ("keep",),
-                "description": "Whether to keep this image for the main collection",
+                "fields": (
+                    "batch",
+                    "keep",
+                    "decided_by",
+                    "decided_at",
+                    "promotion_error",
+                    "promotion_attempts",
+                )
             },
         ),
         (
             "System Information",
-            {
-                "fields": ("created_at", "updated_at"),
-                "classes": ("collapse",),
-            },
+            {"fields": ("created_at", "updated_at"), "classes": ("collapse",)},
         ),
     )
 
-    def title_or_id(self, obj):
-        return obj.title if obj.title else f"PreImage {obj.id}"
+    @admin.display(description="Title")
+    def title_or_uuid(self, obj):
+        return obj.title or f"PreImage {obj.uuid}"
 
-    title_or_id.short_description = "Title/ID"
+    @admin.display(boolean=True, description="Error")
+    def has_error(self, obj):
+        return bool(obj.promotion_error)
+
+    def delete_model(self, request, obj):
+        with transaction.atomic():
+            importing.delete_pre_images(PreImage.objects.filter(pk=obj.pk))
+
+    def delete_queryset(self, request, queryset):
+        with transaction.atomic():
+            importing.delete_pre_images(queryset)
+
+
+@admin.register(ReviewBatch)
+class ReviewBatchAdmin(admin.ModelAdmin):
+    list_display = (
+        "uuid",
+        "pre_collection",
+        "reviewer",
+        "created_at",
+        "expires_at",
+        "submitted_at",
+        "released_at",
+    )
+    list_filter = ("pre_collection",)
+    readonly_fields = (
+        "uuid",
+        "pre_collection",
+        "reviewer",
+        "created_at",
+        "expires_at",
+        "submitted_at",
+        "released_at",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+
+@admin.register(RejectedPreImage)
+class RejectedPreImageAdmin(admin.ModelAdmin):
+    """Tombstones of discarded staged images; delete one to allow a re-import."""
+
+    list_display = (
+        "title",
+        "ref",
+        "original_url",
+        "target_collection",
+        "rejected_by",
+        "rejected_at",
+    )
+    list_filter = ("target_collection",)
+    search_fields = ("title", "ref", "original_url")
+    readonly_fields = (
+        "target_collection",
+        "ref",
+        "original_url",
+        "title",
+        "rejected_by",
+        "rejected_at",
+    )
+
+    def has_add_permission(self, request):
+        return False
 
 
 @admin.register(Image)
@@ -517,13 +581,37 @@ class ImageAdmin(admin.ModelAdmin):
     list_filter = ("difficulty", "scale", "will_not_georef", "collection__source")
     search_fields = ("title", "description", "collection__name")
     readonly_fields = ("created_at", "updated_at", "skip_count")
-    autocomplete_fields = ["duplicate_of", "license"]
-    actions = ["label_scales_action"]
+    autocomplete_fields = ["duplicate_of", "license", "region"]
+    actions = ["label_scales_action", "regenerate_assets_action"]
 
     def label_scales_action(self, request, queryset):
         return HttpResponseRedirect(reverse("images:label_scales"))
 
     label_scales_action.short_description = "Label Image Scales"
+
+    def response_change(self, request, obj):
+        if "_regenerate_assets" in request.POST:
+            process_image.delay(obj.pk, force=True)
+            self.message_user(
+                request,
+                "Queued asset regeneration for this image.",
+                messages.SUCCESS,
+            )
+            return HttpResponseRedirect(request.path)
+        return super().response_change(request, obj)
+
+    @admin.action(description="Regenerate image assets (bump generation)")
+    def regenerate_assets_action(self, request, queryset):
+        image_ids = list(queryset.values_list("pk", flat=True))
+        for image_id in image_ids:
+            process_image.delay(image_id, force=True)
+
+        self.message_user(
+            request,
+            "Queued asset regeneration for %(count)d image(s)."
+            % {"count": len(image_ids)},
+            messages.SUCCESS,
+        )
 
     def get_form(self, request, obj=None, **kwargs):
         form = super().get_form(request, obj, **kwargs)
@@ -557,7 +645,7 @@ class ImageAdmin(admin.ModelAdmin):
                 image_id = int(search_term)
                 queryset = self.model.objects.filter(id=image_id)
                 use_distinct = False
-            except (ValueError, TypeError):
+            except ValueError, TypeError:
                 # If not a number, use normal fuzzy search
                 queryset, use_distinct = super().get_search_results(
                     request, queryset, search_term
@@ -591,6 +679,7 @@ class ImageAdmin(admin.ModelAdmin):
             {
                 "fields": (
                     "collection",
+                    "region",
                     "title",
                     "creator",
                     "permalink",
@@ -947,7 +1036,13 @@ class SubjectMappingAdmin(admin.ModelAdmin):
 
 @admin.register(SubjectMappingActivity)
 class SubjectMappingActivityAdmin(admin.ModelAdmin):
-    list_display = ("user_display", "action", "image_link", "subject_title", "created_at")
+    list_display = (
+        "user_display",
+        "action",
+        "image_link",
+        "subject_title",
+        "created_at",
+    )
     list_filter = ("action", "created_at")
     search_fields = (
         "user__username",
@@ -1055,9 +1150,126 @@ class CommentAdmin(admin.ModelAdmin):
         return form
 
 
+class HomeSubjectsOrderWidget(forms.Widget):
+    """Drag-to-order list of the featured photograph's subjects.
+
+    Renders the subjects of whichever photograph the subjects band is
+    currently pointed at, in the order the band reads them, with markers for
+    the two places the arrangement matters: where the labels split around
+    the picture, and where the overflow link takes over. The hidden input
+    carries the result back as comma-separated subject ids.
+
+    The list follows the *saved* photograph, so choosing a different one in
+    the field above only repopulates it after a save — which is also when
+    the order resets (SiteSettings.save), so there is nothing stale to
+    carry over.
+    """
+
+    template_name = "admin/images/sitesettings/home_subjects_order.html"
+
+    def __init__(self, attrs=None):
+        super().__init__(attrs)
+        # Set by SiteSettingsAdminForm once it knows which photograph is
+        # featured: SubjectMappings in the image page's order.
+        self.mappings = []
+        self.has_image = False
+
+    def render(self, name, value, attrs=None, renderer=None):
+        # render_to_string rather than the form renderer, so the template
+        # can live in the project templates directory with the rest of them.
+        order = [int(subject_id) for subject_id in value or []]
+        positions = {subject_id: index for index, subject_id in enumerate(order)}
+        mappings = sorted(
+            self.mappings,
+            key=lambda mapping: positions.get(mapping.subject_id, len(positions)),
+        )
+        shown = min(len(mappings), HOME_SUBJECT_LABEL_LIMIT)
+        return render_to_string(
+            self.template_name,
+            {
+                "name": name,
+                # Empty unless an order has actually been set: a settings
+                # save shouldn't quietly pin the image page's order in place.
+                "value": ",".join(str(subject_id) for subject_id in order),
+                "subjects": [
+                    {"id": mapping.subject_id, "title": mapping.subject.title}
+                    for mapping in mappings
+                ],
+                "curated_order": ",".join(
+                    str(mapping.subject_id) for mapping in self.mappings
+                ),
+                "has_image": self.has_image,
+                "limit": HOME_SUBJECT_LABEL_LIMIT,
+                # The band gives the odd label out to the first half; see
+                # get_subjects_feature. One label has nothing to split.
+                "photo_marker_at": (shown + 1) // 2 if shown > 1 else None,
+                "overflow_marker_at": (
+                    HOME_SUBJECT_LABEL_LIMIT
+                    if len(mappings) > HOME_SUBJECT_LABEL_LIMIT
+                    else None
+                ),
+                "overflow_count": max(0, len(mappings) - HOME_SUBJECT_LABEL_LIMIT),
+            },
+        )
+
+    def value_from_datadict(self, data, files, name):
+        # Anything unrecognizable is dropped rather than raising: a bad id
+        # in the list only means that label falls back to its curated place.
+        raw = data.get(name) or ""
+        return [int(part) for part in raw.split(",") if part.strip().isdigit()]
+
+
+class SiteSettingsAdminForm(forms.ModelForm):
+    """Settings form that can order the homepage subjects band by hand."""
+
+    # A plain Field, not forms.JSONField: the widget hands over a list of ids
+    # already, and JSONField would json.dumps() it back into a string on the
+    # way to the widget and json.loads() it on the way back.
+    home_subjects_order = forms.Field(
+        required=False,
+        widget=HomeSubjectsOrderWidget,
+        label="Label order",
+        help_text=(
+            "Drag the labels into the order the band should read them in. "
+            "Resets to the image page's order whenever the photograph above "
+            "changes."
+        ),
+    )
+
+    class Meta:
+        model = SiteSettings
+        fields = "__all__"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        widget = self.fields["home_subjects_order"].widget
+        image_id = self.instance.home_subjects_image_id
+        widget.has_image = image_id is not None
+        if image_id is not None:
+            widget.mappings = list(
+                SubjectMapping.objects.filter(image_id=image_id)
+                .select_related("subject")
+                .order_by("order", "subject__title")
+            )
+
+    def clean_home_subjects_order(self):
+        # Only ids the featured photograph actually carries: a subject
+        # untagged since the ordering was set would otherwise sit in the
+        # list forever, and the band has no label to hang on it.
+        widget = self.fields["home_subjects_order"].widget
+        tagged = {mapping.subject_id for mapping in widget.mappings}
+        return [
+            subject_id
+            for subject_id in self.cleaned_data["home_subjects_order"] or []
+            if subject_id in tagged
+        ]
+
+
 @admin.register(SiteSettings)
 class SiteSettingsAdmin(admin.ModelAdmin):
     """Admin configuration for SiteSettings singleton model"""
+
+    form = SiteSettingsAdminForm
 
     def has_add_permission(self, request):
         # Prevent adding multiple instances
@@ -1073,6 +1285,10 @@ class SiteSettingsAdmin(admin.ModelAdmin):
         return super().changeform_view(request, object_id, form_url, extra_context)
 
     change_form_template = "admin/images/sitesettings/change_form.html"
+
+    # Autocomplete rather than a select: the image table is the largest in
+    # the database, and a plain dropdown would try to render all of it.
+    autocomplete_fields = ["home_subjects_image"]
 
     fieldsets = (
         (
@@ -1097,38 +1313,34 @@ class SiteSettingsAdmin(admin.ModelAdmin):
             },
         ),
         (
-            "Default Map View",
+            "Donations",
             {
-                "fields": (
-                    "default_map_longitude",
-                    "default_map_latitude",
-                    "default_map_zoom",
-                ),
-                "description": "Default center and zoom level for maps across the site",
+                "fields": ("donation_url",),
+                "description": "Where /donate sends visitors",
             },
         ),
         (
-            "Default Search Bounding Box",
+            "Homepage Activity Feed",
             {
                 "fields": (
-                    "default_search_bbox_west",
-                    "default_search_bbox_south",
-                    "default_search_bbox_east",
-                    "default_search_bbox_north",
+                    "home_feed_item_count",
+                    "home_feed_show_georeferences",
+                    "home_feed_show_comments",
+                    "home_feed_show_user_milestones",
+                    "home_feed_show_site_milestones",
+                    "home_feed_show_validations",
+                    "home_feed_show_subjects",
+                    "home_feed_show_new_subjects",
+                    "home_feed_show_new_collections",
                 ),
-                "description": "Default bounding box used by the geocoder and other location-based search features",
+                "description": "Controls the recent-activity feed embedded on the homepage",
             },
         ),
         (
-            "Default Subject Bounding Box",
+            "Homepage Subjects Band",
             {
-                "fields": (
-                    "default_subject_bbox_west",
-                    "default_subject_bbox_south",
-                    "default_subject_bbox_east",
-                    "default_subject_bbox_north",
-                ),
-                "description": "Default bounding box used when refreshing OSM metadata for subjects (typically wider than the search bbox to cover the broader region)",
+                "fields": ("home_subjects_image", "home_subjects_order"),
+                "description": 'The photograph labelled in the homepage\'s "The Rabbit Hole Goes Deep" band, shown with the subjects tagged in it. Leave empty to hide the band.',
             },
         ),
     )

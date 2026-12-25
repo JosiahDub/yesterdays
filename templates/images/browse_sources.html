@@ -32,9 +32,23 @@
 {% block content %}
 <div class="row">
     <div class="col-12">
+        <!-- Breadcrumb -->
+        <nav aria-label="breadcrumb" class="mb-4">
+            <ol class="breadcrumb">
+                <li class="breadcrumb-item"><a href="{% url 'home' %}">Home</a></li>
+                <li class="breadcrumb-item active">Sources</li>
+            </ol>
+        </nav>
+
         <div class="mb-4">
             <h1><i class="fas fa-archive me-3"></i>Browse Sources</h1>
         </div>
+
+        {% if browse_region and overall_stats.total_sources < total_source_count %}
+            <div class="alert alert-secondary" role="status">
+                Showing {{ overall_stats.total_sources }} of {{ total_source_count }} source{{ total_source_count|pluralize }} with images in {{ browse_region }}.
+            </div>
+        {% endif %}
 
         <div class="row">
             {% for source in sources %}
@@ -62,20 +76,22 @@
                                     <small class="text-muted">Images</small>
                                 </div>
                                 <div class="col-4">
-                                    <div class="h4 text-success mb-0">{{ source.georeferenced_images }}</div>
-                                    <small class="text-muted">Georeferenced</small>
+                                    <div class="h4 text-success mb-0">{{ source.georeferenced_images|add:source.will_not_georef_images }}</div>
+                                    <small class="text-muted">Done</small>
                                 </div>
                             </div>
 
-                            {% if source.total_images > 0 %}
-                                <div class="progress mb-3" style="height: 8px;">
-                                    {% widthratio source.georeferenced_images source.total_images 100 as completion_percent %}
-                                    <div class="progress-bar bg-success"
-                                         style="width: {{ completion_percent }}%"
-                                         title="{{ source.georeferenced_images }} of {{ source.total_images }} georeferenced">
+                            {% with georef_pool=source.georeferenced_images|add:source.pending_images %}
+                                {% if georef_pool > 0 %}
+                                    <div class="progress mb-3" style="height: 8px;">
+                                        {% widthratio source.georeferenced_images georef_pool 100 as completion_percent %}
+                                        <div class="progress-bar bg-success"
+                                             style="width: {{ completion_percent }}%"
+                                             title="{{ source.georeferenced_images }} of {{ georef_pool }} georeferenced">
+                                        </div>
                                     </div>
-                                </div>
-                            {% endif %}
+                                {% endif %}
+                            {% endwith %}
                         </div>
                         {% if source.pending_images > 0 %}
                             <div class="card-footer bg-body border-top-0">
@@ -93,7 +109,7 @@
                     <div class="text-center py-5">
                         <i class="fas fa-archive fa-3x text-muted mb-3"></i>
                         <h3 class="text-muted">No Sources Available</h3>
-                        <p class="text-muted">There are no image sources configured yet.</p>
+                        <p class="text-muted">{% if browse_region %}There are no image sources with images in {{ browse_region }}.{% else %}There are no image sources configured yet.{% endif %}</p>
                         {% if user.is_staff %}
                             <a href="/admin/images/source/add/" class="btn btn-primary">
                                 <i class="fas fa-plus me-2"></i>Add Source

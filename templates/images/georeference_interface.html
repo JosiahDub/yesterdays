@@ -3,11 +3,11 @@
 
 {% block title %}Georeference Image – Yesterdays{% endblock %}
 
-{% block main_container_class %}container-fluid px-4 my-4{% endblock %}
+{% block main_container_class %}container-fluid my-4{% endblock %}
 
 {% block content %}
-<!-- Constrained header section -->
-<div class="container">
+<!-- Header section (capped at sitewide container width) -->
+<div class="container georeference-capped">
     <!-- Login Warning Banner -->
     {% if not request.user.is_authenticated %}
     <div class="alert alert-warning mb-4" role="alert">
@@ -17,7 +17,7 @@
     {% endif %}
 
     <!-- Header -->
-    <div class="d-flex justify-content-between align-items-center mb-4">
+    <div class="d-flex flex-column flex-sm-row justify-content-between align-items-start align-items-sm-center gap-2 mb-4">
         <div>
             <h1><i class="fas fa-map-marker-alt me-2"></i>Georeference Image</h1>
             {% if request.GET.source or request.GET.image or request.GET.album %}
@@ -89,6 +89,12 @@
     </div>
     {% endif %}
 
+    {% if region_fallback %}
+        <div class="alert alert-info mb-4" role="status">
+            There are no more images to georeference in {{ current_region.long_name }} for your current selection. Showing an image from elsewhere.
+        </div>
+    {% endif %}
+
     {% if current_image %}
         <!-- Already Georeferenced Alert -->
         {% if current_image.georeferences.exists %}
@@ -114,9 +120,11 @@
                 </div>
             </div>
         {% endif %}
+    {% endif %}
 </div>
 
-<!-- Image and Map Cards Container (full width) -->
+{% if current_image %}
+<!-- Image and Map Cards -->
 <div id="primary-georeference-cards" class="d-flex flex-wrap justify-content-center gap-4 mb-4">
     <!-- Image Preview and Metadata Card -->
     <div id="image-preview-card" class="card h-100">
@@ -184,6 +192,7 @@
                             </div>
                         {% endif %}
 
+                        {% if current_image.original_url %}
                         <div class="col-lg-4 col-md-4 col-sm-6">
                             <div class="d-flex">
                                 <dt class="text-muted small me-2">Original URL:</dt>
@@ -194,6 +203,7 @@
                                 </dd>
                             </div>
                         </div>
+                        {% endif %}
 
                         <div class="col-lg-4 col-md-4 col-sm-6">
                             <div class="d-flex">
@@ -306,8 +316,8 @@
     </div>
 </div>
 
-<!-- Notes and Actions (constrained width) -->
-<div class="container">
+<!-- Notes and Actions (capped at sitewide container width) -->
+<div class="container georeference-capped">
     <div class="row mt-4">
         <div class="col-md-6">
             <!-- Confidence and Notes -->
@@ -426,8 +436,8 @@
 </div>
 
 {% else %}
-<!-- No Images Available (constrained width) -->
-<div class="container">
+<!-- No Images Available (capped at sitewide container width) -->
+<div class="container georeference-capped">
     <div class="text-center py-5">
         <i class="fas fa-check-circle fa-4x text-success mb-3"></i>
         <h3 class="text-success">Great Work!</h3>
@@ -494,8 +504,8 @@
 
 {% block extra_js %}
 <script>
-    // Configuration object for georeference_interface.js
-    // This passes Django template variables to the standalone JavaScript file
+    // Configuration object for assets/js/pages/georeference_interface/
+    // This passes Django template variables to the page bundle
     window.georeferenceConfig = {
         {% if current_image %}
         currentImage: {
@@ -503,7 +513,7 @@
             isGeoreferenced: {{ current_image.georeferences.exists|yesno:"true,false" }},
             title: "{{ current_image.title|default:"null"|escapejs }}",
             permalink: "{{ current_image.display_permalink }}",
-            originalUrl: "{{ current_image.original_url }}",
+            originalUrl: "{{ current_image.original_url|default:''|escapejs }}",
             description: "{{ current_image.description|default:"null"|escapejs }}",
             dateDisplay: "{{ current_image.date_display }}",
             difficulty: "{{ current_image.difficulty|default:"null"|safe }}",
@@ -523,9 +533,6 @@
         isAuthenticated: {{ request.user.is_authenticated|yesno:"true,false" }},
         difficultyFilters: {{ difficulty_filters_json|safe }},
         remainingCount: {{ remaining_count|default:0 }},
-        defaultMapLat: {{ default_map_center.1|floatformat:6 }},
-        defaultMapLng: {{ default_map_center.0|floatformat:6 }},
-        defaultMapZoom: {{ default_map_zoom }},
         urls: {
             georeferenceImage: {% if current_image %}"{% url 'images:georeference_image' current_image.id %}"{% else %}null{% endif %},
             skipImage: {% if current_image %}"{% url 'images:skip_image' current_image.id %}"{% else %}null{% endif %},
@@ -541,5 +548,5 @@
 </script>
 
 <!-- Load the standalone JavaScript file -->
-{% vite_asset 'assets/js/pages/georeference_interface.js' %}
+{% vite_asset 'assets/js/pages/georeference_interface/index.ts' %}
 {% endblock %}

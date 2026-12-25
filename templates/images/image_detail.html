@@ -13,7 +13,11 @@
 
 
 {% block extra_css %}
+{% if image.iiif_url %}
+<link rel="preload" href="{{ image.iiif_url }}/info.json" as="fetch" crossorigin>
+{% else %}
 <link rel="preload" as="image" href="{{ image.display_permalink }}">
+{% endif %}
 {% endblock %}
 
 
@@ -27,17 +31,17 @@
         isAuthenticated: {{ request.user.is_authenticated|yesno:'true,false' }},
         isGeoreferenced: {{ image.is_georeferenced|yesno:'true,false' }},
         isAerial: {{ image.aerial|yesno:'true,false' }},
-        {% if image.is_georeferenced and image.get_georeference %}
+        {% if image.is_georeferenced and georeference %}
         georeference: {
-            id: {{ image.get_georeference.id }},
-            lat: {{ image.get_georeference.point.y|floatformat:6 }},
-            lng: {{ image.get_georeference.point.x|floatformat:6 }},
-            {% if image.get_georeference.direction is not None %}
-            direction: {{ image.get_georeference.direction }},
+            id: {{ georeference.id }},
+            lat: {{ georeference.point.y|floatformat:6 }},
+            lng: {{ georeference.point.x|floatformat:6 }},
+            {% if georeference.direction is not None %}
+            direction: {{ georeference.direction }},
             {% else %}
             direction: null,
             {% endif %}
-            validationUrl: '{% url "images:validate_georeference" image.get_georeference.id %}'
+            validationUrl: '{% url "images:validate_georeference" georeference.id %}'
         },
         {% else %}
         georeference: null,
@@ -45,9 +49,6 @@
         avgRating: {{ avg_rating|default:'null' }},
         userRating: {{ user_rating|default:'null' }},
         ratingCount: {{ rating_count|default:'0' }},
-        defaultMapLat: {{ default_map_center.1|floatformat:6 }},
-        defaultMapLng: {{ default_map_center.0|floatformat:6 }},
-        defaultMapZoom: {{ default_map_zoom }},
         urls: {
             markDifficulty: '{% url "images:mark_difficulty" image.id %}',
             markScale: '{% url "images:mark_scale" image.id %}',
@@ -62,7 +63,8 @@
             removeFromAlbum: '{% url "images:remove_image_from_album" %}',
             reorderSubjects: '{% url "subjects:reorder_subjects" image.id %}',
             addComment: '/{{ image.id }}/add-comment/',
-            rate: '/{{ image.id }}/rate/'
+            rate: '/{{ image.id }}/rate/',
+            queueFeaturedImage: '{% url "images:queue_featured_image" image.id %}'
         }
     };
 </script>
@@ -76,6 +78,7 @@
         <!-- Breadcrumb -->
         <nav aria-label="breadcrumb" class="mb-4">
             <ol class="breadcrumb">
+                <li class="breadcrumb-item"><a href="{% url 'home' %}">Home</a></li>
                 <li class="breadcrumb-item"><a href="{% url 'images:browse_sources' %}">Sources</a></li>
                 <li class="breadcrumb-item"><a href="{{ image.collection.source.get_absolute_url }}">{{ image.collection.source.name }}</a></li>
                 <li class="breadcrumb-item"><a href="{{ image.collection.get_absolute_url }}">{{ image.collection.name }}</a></li>
@@ -98,27 +101,29 @@
                             {% endif %}
                         </h5>
                         <div class="d-flex gap-2 flex-wrap">
-
-                            {% if image.difficulty %}
-                                <span class="badge status-badge
-                                    {% if image.difficulty == 'easy' %}bg-success
-                                    {% elif image.difficulty == 'medium' %}text-bg-warning
-                                    {% else %}bg-danger{% endif %}">
-                                    <i class="fas fa-signal me-1"></i>{{ image.difficulty|capfirst }}
-                                </span>
-                            {% endif %}
-
-                            <span class="badge status-badge {% if image.duplicate_of %}bg-secondary{% elif image.is_georeferenced %}bg-success{% elif image.will_not_georef %}bg-secondary{% else %}text-bg-warning{% endif %}">
-                                {% if image.duplicate_of %}
-                                    <i class="fas fa-copy me-1"></i>Duplicate
-                                {% elif image.is_georeferenced %}
-                                    <i class="fas fa-map-marker-alt me-1"></i>Georeferenced
-                                {% elif image.will_not_georef %}
-                                    <i class="fas fa-ban me-1"></i>Will Not Georeference
-                                {% else %}
-                                    <i class="fas fa-clock me-1"></i>Available
+                            {% with georeferenced=image.is_georeferenced %}
+                                <!-- Difficulty only shown if image needs georeferencing -->
+                                {% if image.difficulty and not georeferenced and not image.will_not_georef %}
+                                    <span class="badge status-badge
+                                        {% if image.difficulty == 'easy' %}bg-success
+                                        {% elif image.difficulty == 'medium' %}text-bg-warning
+                                        {% else %}bg-danger{% endif %}">
+                                        <i class="fas fa-signal me-1"></i>{{ image.difficulty|capfirst }}
+                                    </span>
                                 {% endif %}
-                            </span>
+
+                                <span class="badge status-badge {% if image.duplicate_of %}bg-secondary{% elif georeferenced %}bg-success{% elif image.will_not_georef %}bg-secondary{% else %}text-bg-warning{% endif %}">
+                                    {% if image.duplicate_of %}
+                                        <i class="fas fa-copy me-1"></i>Duplicate
+                                    {% elif georeferenced %}
+                                        <i class="fas fa-map-marker-alt me-1"></i>Georeferenced
+                                    {% elif image.will_not_georef %}
+                                        <i class="fas fa-ban me-1"></i>Will Not Georeference
+                                    {% else %}
+                                        <i class="fas fa-clock me-1"></i>Available
+                                    {% endif %}
+                                </span>
+                            {% endwith %}
                         </div>
                     </div>
                     <div class="card-body p-0">
@@ -153,7 +158,7 @@
                     <div class="card-header">
                         <div class="d-flex justify-content-between align-items-center">
                             <h5 class="mb-0"><i class="fas fa-map me-2"></i>{% if polygonal_georeference and not image.is_georeferenced %}Aerial Georeference{% else %}Current Georeference{% endif %}</h5>
-                            {% if image.get_georeference %}
+                            {% if georeference %}
                             <div class="form-check form-switch">
                                 <input class="form-check-input" type="checkbox" id="show-other-images-toggle" autocomplete="off">
                                 <label class="form-check-label" for="show-other-images-toggle">
@@ -168,34 +173,34 @@
                     </div>
                     <div class="card-body p-0">
                         <div class="map-container">
-                            {% if image.get_georeference %}
-                                {% include 'images/partials/map_display.html' with image_id=image.id map_id='image-detail-map' height='40vh' center_lat=image.get_georeference.point.y center_lng=image.get_georeference.point.x zoom_level=16 aerial_georeference=polygonal_georeference show_other_images=True current_image_direction=image.get_georeference.direction %}
+                            {% if georeference %}
+                                {% include 'images/partials/map_display.html' with image_id=image.id map_id='image-detail-map' height='40vh' center_lat=georeference.point.y center_lng=georeference.point.x zoom_level=16 aerial_georeference=polygonal_georeference map_date_year=image.map_date_year show_other_images=True current_image_direction=georeference.direction %}
                             {% elif polygonal_georeference %}
-                                {% include 'images/partials/map_display.html' with map_id='image-detail-map' height='40vh' aerial_georeference=polygonal_georeference disable_image_points=True %}
+                                {% include 'images/partials/map_display.html' with map_id='image-detail-map' height='40vh' aerial_georeference=polygonal_georeference map_date_year=image.map_date_year disable_image_points=True %}
                             {% endif %}
                         </div>
                     </div>
                     {% if image.is_georeferenced %}
                     <div class="card-footer">
                         <div class="row g-2 text-center">
-                            {% if image.get_georeference %}
+                            {% if georeference %}
                             <div class="col-md-4">
                                 <small class="text-muted d-block">Coordinates</small>
-                                <span class="coordinate-display">{{ image.get_georeference.point.y|floatformat:6 }}, {{ image.get_georeference.point.x|floatformat:6 }}</span>
+                                <span class="coordinate-display">{{ georeference.point.y|floatformat:6 }}, {{ georeference.point.x|floatformat:6 }}</span>
                             </div>
-                            {% if image.get_georeference.direction is not None %}
+                            {% if georeference.direction is not None %}
                             <div class="col-md-4">
                                 <small class="text-muted d-block">Direction</small>
                                 <span class="coordinate-display">
-                                    {{ image.get_georeference.direction }}°
-                                    {% if image.get_georeference.direction == 0 %} (N)
-                                    {% elif image.get_georeference.direction == 90 %} (E)
-                                    {% elif image.get_georeference.direction == 180 %} (S)
-                                    {% elif image.get_georeference.direction == 270 %} (W)
-                                    {% elif image.get_georeference.direction >= 315 or image.get_georeference.direction < 45 %} (N)
-                                    {% elif image.get_georeference.direction >= 45 and image.get_georeference.direction < 135 %} (E)
-                                    {% elif image.get_georeference.direction >= 135 and image.get_georeference.direction < 225 %} (S)
-                                    {% elif image.get_georeference.direction >= 225 and image.get_georeference.direction < 315 %} (W)
+                                    {{ georeference.direction }}°
+                                    {% if georeference.direction == 0 %} (N)
+                                    {% elif georeference.direction == 90 %} (E)
+                                    {% elif georeference.direction == 180 %} (S)
+                                    {% elif georeference.direction == 270 %} (W)
+                                    {% elif georeference.direction >= 315 or georeference.direction < 45 %} (N)
+                                    {% elif georeference.direction >= 45 and georeference.direction < 135 %} (E)
+                                    {% elif georeference.direction >= 135 and georeference.direction < 225 %} (S)
+                                    {% elif georeference.direction >= 225 and georeference.direction < 315 %} (W)
                                     {% endif %}
                                 </span>
                             </div>
@@ -240,18 +245,38 @@
                             <dt class="col-sm-5">Date:</dt>
                             <dd class="col-sm-7">{{ image.date_display }}</dd>
 
+                            <dt class="col-sm-5">Region:</dt>
+                            <dd class="col-sm-7">
+                                {% with region=image.effective_region %}
+                                {% if region %}
+                                    {# Selects the region and lands on its homepage (regions.middleware). #}
+                                    <a href="{% url 'home' %}?region={{ region.wikidata_item.wikidata_id|urlencode }}" class="text-decoration-none" title="Explore {{ region.short_name }}">
+                                        {{ region.long_name }}
+                                    </a>
+                                    {% if not image.region %}
+                                        <br>
+                                        <span class="text-muted small">(inherited from {% if image.collection.region %}collection{% else %}source{% endif %})</span>
+                                    {% endif %}
+                                {% else %}
+                                    <span class="text-muted">None</span>
+                                {% endif %}
+                                {% endwith %}
+                            </dd>
+
                             {% if image.description %}
                                 <dt class="col-sm-5">Description:</dt>
                                 <dd class="col-sm-7">{{ image.description }}</dd>
                             {% endif %}
 
-                            <dt class="col-sm-5">Source:</dt>
-                            <dd class="col-sm-7">
-                                <a href="{{ image.original_url }}" target="_blank" class="text-decoration-none" id="source-link">
-                                    <span id="source-domain">Loading...</span>
-                                    <i class="fas fa-external-link-alt ms-1 small"></i>
-                                </a>
-                            </dd>
+                            {% if image.original_url %}
+                                <dt class="col-sm-5">Source:</dt>
+                                <dd class="col-sm-7">
+                                    <a href="{{ image.original_url }}" target="_blank" class="text-decoration-none" id="source-link">
+                                        <span id="source-domain">Loading...</span>
+                                        <i class="fas fa-external-link-alt ms-1 small"></i>
+                                    </a>
+                                </dd>
+                            {% endif %}
 
                             {% if image.license %}
                                 <dt class="col-sm-5">License:</dt>
@@ -342,14 +367,16 @@
                             <dl class="row">
                                 <dt class="col-sm-5">By:</dt>
                                 <dd class="col-sm-7">
-                                    <i class="fas fa-user me-1"></i>
-                                    {% if polygonal_georeference.georeferenced_by %}
-                                        <a href="{% url 'user_profile' polygonal_georeference.georeferenced_by.get_display_name %}" class="text-decoration-none">
-                                            {{ polygonal_georeference.georeferenced_by.get_display_name }}
-                                        </a>
-                                    {% else %}
-                                        Anonymous
-                                    {% endif %}
+                                    <span class="d-flex align-items-center gap-2">
+                                        {% include 'auth/partials/user_avatar.html' with avatar_user=polygonal_georeference.georeferenced_by only %}
+                                        {% if polygonal_georeference.georeferenced_by %}
+                                            <a href="{% url 'user_profile' polygonal_georeference.georeferenced_by.get_display_name %}" class="text-decoration-none">
+                                                {{ polygonal_georeference.georeferenced_by.get_display_name }}
+                                            </a>
+                                        {% else %}
+                                            Anonymous
+                                        {% endif %}
+                                    </span>
                                 </dd>
 
                                 <dt class="col-sm-5">Date:</dt>
@@ -414,19 +441,21 @@
                             <dl class="row">
                                 <dt class="col-sm-5">By:</dt>
                                 <dd class="col-sm-7">
-                                    <i class="fas fa-user me-1"></i>
-                                    {% if image.get_georeference.georeferenced_by %}
-                                        <a href="{% url 'user_profile' image.get_georeference.georeferenced_by.get_display_name %}" class="text-decoration-none">
-                                            {{ image.get_georeference.georeferenced_by.get_display_name }}
-                                        </a>
-                                    {% else %}
-                                        Anonymous
-                                    {% endif %}
+                                    <span class="d-flex align-items-center gap-2">
+                                        {% include 'auth/partials/user_avatar.html' with avatar_user=georeference.georeferenced_by only %}
+                                        {% if georeference.georeferenced_by %}
+                                            <a href="{% url 'user_profile' georeference.georeferenced_by.get_display_name %}" class="text-decoration-none">
+                                                {{ georeference.georeferenced_by.get_display_name }}
+                                            </a>
+                                        {% else %}
+                                            Anonymous
+                                        {% endif %}
+                                    </span>
                                 </dd>
 
                                 <dt class="col-sm-5">Date:</dt>
                                 <dd class="col-sm-7">
-                                    <i class="fas fa-calendar me-1"></i>{{ image.get_georeference.georeferenced_at|date:"M j, Y" }}
+                                    <i class="fas fa-calendar me-1"></i>{{ georeference.georeferenced_at|date:"M j, Y" }}
                                 </dd>
 
                                 <dt class="col-sm-5">Total:</dt>
@@ -438,15 +467,15 @@
 
                                 <dt class="col-sm-5">Confidence:</dt>
                                 <dd class="col-sm-7">
-                                    <span class="badge {% if image.get_georeference.confidence == 'high' %}bg-success{% elif image.get_georeference.confidence == 'medium' %}text-bg-warning{% elif image.get_georeference.confidence == 'low' %}bg-danger{% else %}bg-secondary{% endif %}">
-                                        {{ image.get_georeference.confidence|capfirst }}
+                                    <span class="badge {% if georeference.confidence == 'high' %}bg-success{% elif georeference.confidence == 'medium' %}text-bg-warning{% elif georeference.confidence == 'low' %}bg-danger{% else %}bg-secondary{% endif %}">
+                                        {{ georeference.confidence|capfirst }}
                                     </span>
                                 </dd>
 
                                 <dt class="col-sm-5">Validations:</dt>
                                 <dd class="col-sm-7">
-                                    {% with validation_counts=image.get_georeference.get_validation_counts %}
-                                        {% if image.get_georeference.validation_count > 0 %}
+                                    {% with validation_counts=georeference.get_validation_counts %}
+                                        {% if georeference.validation_count > 0 %}
                                             <div class="badge-group d-flex flex-wrap">
                                                 {% if validation_counts.correct > 0 %}
                                                     <span class="badge bg-success" title="{{ validation_counts.correct }} correct validation{{ validation_counts.correct|pluralize }}">
@@ -524,7 +553,7 @@
                             </a>
                         {% elif image.is_georeferenced %}
                             {% if request.user.is_authenticated %}
-                                {% if image.get_georeference.georeferenced_by and request.user == image.get_georeference.georeferenced_by %}
+                                {% if georeference.georeferenced_by and request.user == georeference.georeferenced_by %}
                                     <div class="alert alert-success mb-3">
                                         <i class="fas fa-user-check me-2"></i>
                                         You submitted the current georeference.
@@ -550,7 +579,7 @@
                             {% else %}
                                 <div class="alert alert-info mb-3">
                                     <i class="fas fa-info-circle me-2"></i>
-                                    This image has been georeferenced.
+                                    This image has been georeferenced. <a href="{% url 'osm_auth:login' %}">Login with OpenStreetMap</a> to submit a correction.
                                 </div>
                             {% endif %}
                         {% endif %}
@@ -585,9 +614,11 @@
 
                         <!-- External links -->
                         <div class="d-grid gap-2">
+                            {% if image.original_url %}
                             <a href="{{ image.original_url }}" target="_blank" class="btn btn-outline-success btn-sm">
                                 <i class="fas fa-external-link-alt me-1"></i>View Original Source
                             </a>
+                            {% endif %}
                             {% if image.embedding %}
                             <a href="{% url 'images:find_similar_images' image.id %}" class="btn btn-outline-primary btn-sm">
                                 <i class="fas fa-search me-1"></i>Find Similar Images
@@ -698,6 +729,11 @@
                                 {% endif %}
                             </button>
 
+                            <!-- Queue for Image of the Day -->
+                            <button type="button" class="btn btn-outline-info btn-sm w-100 mb-2" data-bs-toggle="modal" data-bs-target="#queueFeaturedImageModal">
+                                <i class="fas fa-calendar-day me-1"></i>Queue for Featured Image
+                            </button>
+
                             <a href="/admin/images/image/{{ image.id }}/change/" class="btn btn-outline-secondary btn-sm w-100">
                                 <i class="fas fa-edit me-1"></i>Edit in Admin
                             </a>
@@ -722,7 +758,7 @@
                             {% for duplicate in image.duplicates.all %}
                             <div class="col-lg-3 col-md-4 col-sm-6">
                                 <div class="card h-100 shadow-sm">
-                                    <img src="{{ duplicate.display_permalink }}"
+                                    <img src="{% if duplicate.thumbnail %}{{ duplicate.thumbnail }}{% else %}{{ duplicate.display_permalink }}{% endif %}"
                                          alt="{% if duplicate.title %}{{ duplicate.title }}{% else %}Duplicate Image #{{ duplicate.id }}{% endif %}"
                                          class="card-img-top"
                                          style="height: 200px; object-fit: cover; cursor: pointer;"
@@ -775,8 +811,8 @@
 </div>
 
 <!-- Validation Modal -->
-{% if image.is_georeferenced and request.user.is_authenticated and image.get_georeference and image.get_georeference.id %}
-    {% if not image.get_georeference.georeferenced_by or request.user != image.get_georeference.georeferenced_by %}
+{% if image.is_georeferenced and request.user.is_authenticated and georeference and georeference.id %}
+    {% if not georeference.georeferenced_by or request.user != georeference.georeferenced_by %}
 <div class="modal fade" id="validateModal" tabindex="-1">
     <div class="modal-dialog">
         <div class="modal-content">
@@ -857,6 +893,72 @@
                     <button type="submit" class="btn btn-primary">
                         <i class="fas fa-comment me-1"></i>Submit Comment
                     </button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+{% endif %}
+<!-- Queue for Featued Image Modal (staff only) -->
+{% if user.is_staff %}
+<div class="modal fade" id="queueFeaturedImageModal" tabindex="-1">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">Queue for Image of the Day</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <form id="queueFeaturedImageForm">
+                <div class="modal-body">
+                    {% csrf_token %}
+                    {% if queue_regions %}
+                    <div class="mb-3">
+                        <label for="featuredImageRegion" class="form-label">Region</label>
+                        <select class="form-select" id="featuredImageRegion" name="region" required>
+                            {% if not queue_default_region %}
+                            <!-- Nothing to preselect, so make the empty choice explicit
+                                 rather than let the browser pick the first region. -->
+                            <option value="" selected disabled>Choose a region…</option>
+                            {% endif %}
+                            {% for region in queue_regions %}
+                            <option value="{{ region.slug }}"{% if region.pk == queue_default_region.pk %} selected{% endif %}>{{ region.long_name }}</option>
+                            {% endfor %}
+                        </select>
+                        <div class="form-text">
+                            Each region keeps its own queue; this image is featured on that region's homepage.
+                            {% if not queue_default_region %}This image belongs to no region, so none is preselected.{% endif %}
+                        </div>
+                    </div>
+                    <div class="mb-3">
+                        <label for="featuredImageDay" class="form-label">Date <span class="text-muted">(optional)</span></label>
+                        <input type="date" class="form-control" id="featuredImageDay" name="day">
+                        <div class="form-text">Leave blank to use the next open day in that region's queue. Choosing a date pins the image to that day.</div>
+                    </div>
+                    <div class="mb-3">
+                        <label for="featuredImageNote" class="form-label">Note <span class="text-muted">(optional)</span></label>
+                        <textarea class="form-control" id="featuredImageNote" name="note" rows="3" maxlength="500"
+                                  placeholder="Add an optional note about this entry..."></textarea>
+                        <div class="form-text">This note will appear under the image on the homepage the day it is featured.</div>
+                    </div>
+                    <div class="form-check">
+                        <input type="checkbox" class="form-check-input" id="featuredImageQuoteMe" name="quote_me">
+                        <label class="form-check-label" for="featuredImageQuoteMe">
+                            Publicly quote me for this note
+                        </label>
+                    </div>
+                    {% else %}
+                    <div class="alert alert-warning mb-0">
+                        <i class="fas fa-exclamation-triangle me-2"></i>No regions exist yet, so there is no queue to add this image to.
+                    </div>
+                    {% endif %}
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">{% if queue_regions %}Cancel{% else %}Close{% endif %}</button>
+                    {% if queue_regions %}
+                    <button type="submit" class="btn btn-primary">
+                        <i class="fas fa-calendar-day me-1"></i>Add to Queue
+                    </button>
+                    {% endif %}
                 </div>
             </form>
         </div>

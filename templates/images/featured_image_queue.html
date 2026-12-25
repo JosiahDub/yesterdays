@@ -1,0 +1,81 @@
+{% extends 'base.html' %}
+
+{% block title %}Featured Image Queue – Yesterdays{% endblock %}
+
+{% block content %}
+<div class="row">
+    <div class="col-12">
+        <div class="d-flex align-items-center justify-content-between mb-4">
+            <div>
+                <h1 class="mb-0"><i class="fas fa-calendar-day me-3"></i>Featured Image Queue</h1>
+                {% if region %}
+                <div class="text-muted mt-1"><i class="fas fa-map-marker-alt me-2"></i>{{ region.long_name }}</div>
+                {% endif %}
+            </div>
+            {% if region %}
+            <span class="badge {{ days_queued_badge_class|default:"bg-secondary" }} fs-6">{{ days_queued }} next day{{ days_queued|pluralize }} queued</span>
+            {% endif %}
+        </div>
+
+        {% if not region %}
+        <!-- Queues are per region, and the region comes from the navbar
+             selector — there is no queue to show until one is picked. -->
+        <div class="alert alert-info">
+            <i class="fas fa-info-circle me-2"></i>Each region has its own queue. Choose a region in the navbar to see it.
+        </div>
+        {% elif entries %}
+        <div class="table-responsive">
+            <table class="table table-hover align-middle">
+                <thead>
+                    <tr>
+                        <th scope="col">Day</th>
+                        <th scope="col">Image</th>
+                        <th scope="col">Note</th>
+                        <th scope="col">Quoted User</th>
+                        <th scope="col" class="text-end"></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for entry in entries %}
+                    <tr{% if entry.day == today %} class="table-primary"{% endif %}>
+                        <td class="text-nowrap">
+                            {{ entry.day|date:"M j, Y" }}
+                            {% if entry.locked %}
+                            <i class="fas fa-lock ms-2" title="Locked"></i>
+                            {% endif %}
+                        </td>
+                        <td>
+                            <div class="d-flex align-items-center">
+                                {% if entry.image.thumbnail or entry.image.permalink %}
+                                <img src="{{ entry.image.thumbnail|default:entry.image.permalink }}"
+                                     alt="{{ entry.image.title }}"
+                                     class="rounded me-3"
+                                     style="width: 60px; height: 60px; object-fit: cover;">
+                                {% endif %}
+                                <a href="{{ entry.image.get_absolute_url }}">{{ entry.image.title }}</a>
+                            </div>
+                        </td>
+                        <td>
+                            {% if entry.note %}{{ entry.note|truncatechars:80 }}{% else %}<span class="text-muted">—</span>{% endif %}
+                        </td>
+                        <td class="text-nowrap">
+                            {% if entry.user %}{% include 'auth/partials/user_badge.html' with user=entry.user %}{% else %}<span class="text-muted">—</span>{% endif %}
+                        </td>
+                        <td class="text-end">
+                            <a href="{% url 'images:featured_image_edit' entry.pk %}" class="btn btn-sm btn-outline-secondary">
+                                <i class="fas fa-edit me-1"></i>Edit
+                            </a>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="alert alert-info">
+            <i class="fas fa-info-circle me-2"></i>No images are queued for {{ region.short_name }} yet.
+        </div>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

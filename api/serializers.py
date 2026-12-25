@@ -2,6 +2,7 @@ import ipaddress
 import json
 from urllib.parse import urlsplit
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError as DjangoValidationError
 from edtf import parse_edtf
@@ -9,6 +10,7 @@ from edtf.parser.edtf_exceptions import EDTFParseException
 from oauth2_provider.settings import oauth2_settings
 from oauth2_provider.validators import AllowedURIValidator
 from rest_framework import serializers
+from rest_framework.validators import UniqueValidator
 from rest_framework_gis.serializers import GeoFeatureModelSerializer
 
 
@@ -32,9 +34,11 @@ from images.models import (
     GeoreferenceValidation,
     Image,
     License,
+    PreCollection,
     Source,
 )
 from subjects.models import OsmElement, Subject, WikidataItem
+from subjects.sparql_safety import looks_like_qid
 
 # ---------------------------------------------------------------------------
 # Users
@@ -174,6 +178,7 @@ class SubjectSummarySerializer(serializers.ModelSerializer):
 
 class SubjectSerializer(serializers.ModelSerializer):
     wikidata = WikidataItemSerializer(source="wikidata_item", read_only=True)
+    description = serializers.SerializerMethodField()
     image_count = serializers.IntegerField(read_only=True)
     images_url = serializers.SerializerMethodField()
 
@@ -189,6 +194,9 @@ class SubjectSerializer(serializers.ModelSerializer):
             "images_url",
         ]
 
+    def get_description(self, obj):
+        return obj.get_description()
+
     def get_images_url(self, obj):
         request = self.context.get("request")
         if request:
@@ -199,10 +207,13 @@ class SubjectSerializer(serializers.ModelSerializer):
 class OsmElementGeoSerializer(GeoFeatureModelSerializer):
     """OSM geometry for a subject as a GeoJSON Feature."""
 
+    # None until the element's type has been recorded; see OsmElement.osm_type.
+    osm_ref = serializers.CharField(read_only=True, allow_null=True)
+
     class Meta:
         model = OsmElement
         geo_field = "geometry"
-        fields = ["osm_id"]
+        fields = ["osm_id", "osm_type", "osm_ref"]
 
 
 # ---------------------------------------------------------------------------
@@ -508,7 +519,7 @@ class SourceCreateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Source
         fields = ["id", "name", "slug", "url", "description", "public"]
-        read_only_fields = ["id", "slug"]
+        read_only_fields = ["id"]
         extra_kwargs = {
             "public": {"required": False, "default": False},
         }
@@ -518,7 +529,7 @@ class CollectionCreateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Collection
         fields = ["id", "name", "slug", "source", "url", "description", "public"]
-        read_only_fields = ["id", "slug"]
+        read_only_fields = ["id"]
         extra_kwargs = {
             "url": {"required": False, "default": ""},
             "description": {"required": False, "default": ""},
@@ -526,8 +537,34 @@ class CollectionCreateSerializer(serializers.ModelSerializer):
         }
 
 
-class ImportCommitSerializer(serializers.Serializer):
-    slot_id = serializers.UUIDField()
+class SubjectRelatedField(serializers.SlugRelatedField):
+    """Resolve a subject from its Wikidata Q-ID or, failing that, its slug.
+
+    Slugs are not unique, so one that matches several subjects is rejected
+    rather than guessed at.
+    """
+
+    default_error_messages = {
+        "ambiguous": (
+            "More than one subject has the slug {value}; use its Wikidata Q-ID instead."
+        ),
+    }
+
+    def to_internal_value(self, data):
+        if looks_like_qid(data):
+            try:
+                return self.get_queryset().get(wikidata_item__wikidata_id=data)
+            except Subject.DoesNotExist:
+                self.fail("does_not_exist", slug_name="wikidata_id", value=data)
+        try:
+            return super().to_internal_value(data)
+        except Subject.MultipleObjectsReturned:
+            self.fail("ambiguous", value=data)
+
+
+class ImportMetadataSerializer(serializers.Serializer):
+    """Image metadata supplied when committing an uploaded file."""
+
     title = serializers.CharField(max_length=500)
     original_date = serializers.CharField(max_length=50)
     edtf_date = serializers.CharField(max_length=50)
@@ -547,6 +584,13 @@ class ImportCommitSerializer(serializers.Serializer):
     )
     mirror = serializers.ChoiceField(
         choices=["none", "h", "v"], required=False, default="none"
+    )
+    subjects = SubjectRelatedField(
+        many=True,
+        slug_field="slug",
+        queryset=Subject.objects.all(),
+        required=False,
+        default=list,
     )
 
     def validate_edtf_date(self, value):
@@ -571,6 +615,10 @@ class ImportCommitSerializer(serializers.Serializer):
         return value
 
 
+class ImportCommitSerializer(ImportMetadataSerializer):
+    slot_id = serializers.UUIDField()
+
+
 class ImportCancelSerializer(serializers.Serializer):
     slot_ids = serializers.ListField(
         child=serializers.UUIDField(), min_length=1, max_length=100
@@ -579,6 +627,109 @@ class ImportCancelSerializer(serializers.Serializer):
 
 class ImageReplaceSerializer(serializers.Serializer):
     slot_id = serializers.UUIDField()
+
+
+PRE_COLLECTION_EXISTS = (
+    "This collection already has a pre-collection; stage images into that one."
+)
+
+
+class PreCollectionSerializer(serializers.ModelSerializer):
+    """A staged-import review queue and how many of its images are in each state."""
+
+    counts = serializers.SerializerMethodField()
+    review_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PreCollection
+        fields = [
+            "id",
+            "name",
+            "description",
+            "target_collection",
+            "created_at",
+            "counts",
+            "review_url",
+        ]
+        read_only_fields = ["id", "created_at"]
+        extra_kwargs = {
+            "description": {"required": False, "default": ""},
+            "target_collection": {
+                "validators": [
+                    UniqueValidator(
+                        queryset=PreCollection.objects.all(),
+                        message=PRE_COLLECTION_EXISTS,
+                    )
+                ]
+            },
+        }
+
+    def get_review_url(self, obj):
+        url = obj.get_absolute_url()
+        request = self.context.get("request")
+        return request.build_absolute_uri(url) if request else url
+
+    def get_counts(self, obj):
+        return {
+            "uploading": getattr(obj, "uploading_count", 0),
+            "awaiting_review": getattr(obj, "awaiting_review_count", 0),
+            "reserved": getattr(obj, "reserved_count", 0),
+            "queued_for_import": getattr(obj, "queued_count", 0),
+            "errors": getattr(obj, "error_count", 0),
+        }
+
+
+class StagedUploadItemSerializer(serializers.Serializer):
+    content_type = serializers.CharField(
+        max_length=100, required=False, default="image/jpeg"
+    )
+    # Optional: lets a previously rejected image be skipped before upload.
+    reference_id = serializers.CharField(
+        required=False, allow_blank=True, max_length=100, default=""
+    )
+    source_url = serializers.URLField(required=False, allow_blank=True, default="")
+
+
+class StagedUploadSerializer(serializers.Serializer):
+    items = StagedUploadItemSerializer(many=True, allow_empty=False)
+
+    def validate_items(self, value):
+        limit = settings.PRECOLLECTION_UPLOAD_MAX_SLOTS
+        if len(value) > limit:
+            raise serializers.ValidationError(f"At most {limit} items per request.")
+        return value
+
+
+class StagedCommitItemSerializer(ImportMetadataSerializer):
+    pre_image_uuid = serializers.UUIDField()
+
+
+class StagedCommitSerializer(serializers.Serializer):
+    items = serializers.ListField(child=serializers.DictField(), allow_empty=False)
+
+    def validate_items(self, value):
+        limit = settings.PRECOLLECTION_UPLOAD_MAX_SLOTS
+        if len(value) > limit:
+            raise serializers.ValidationError(f"At most {limit} items per request.")
+        return value
+
+
+class StagedCancelSerializer(serializers.Serializer):
+    pre_image_uuids = serializers.ListField(
+        child=serializers.UUIDField(), min_length=1, max_length=500
+    )
+
+
+class StagedRenewSerializer(serializers.Serializer):
+    pre_image_uuids = serializers.ListField(child=serializers.UUIDField(), min_length=1)
+
+    def validate_pre_image_uuids(self, value):
+        limit = settings.PRECOLLECTION_UPLOAD_MAX_SLOTS
+        if len(value) > limit:
+            raise serializers.ValidationError(
+                f"At most {limit} slots can be renewed per request."
+            )
+        return value
 
 
 class AppRegistrationSerializer(serializers.Serializer):

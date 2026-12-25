@@ -17,10 +17,12 @@ import markdown
 import nh3
 import requests
 from botocore.exceptions import ClientError
-from django.db import connection
+from django.db.models import F, Sum
+from django.db.models.functions import Coalesce
 from django.urls import reverse
 from markdown.extensions import Extension
 from markdown.inlinepatterns import InlineProcessor
+from PIL import Image as PILImage
 from tqdm import tqdm
 
 # Allowed HTML tags for sanitized content
@@ -30,6 +32,23 @@ ALLOWED_TAGS = {"p", "br", "strong", "em", "u", "ul", "ol", "li", "blockquote", 
 ALLOWED_ATTRIBUTES = {
     "a": {"href", "title"},
 }
+
+# PIL modes that store more than 8 bits per channel. A direct .convert("RGB")
+# on these clamps any value above 255 to white instead of rescaling.
+_HIGH_DEPTH_MODES = ("I", "I;16", "I;16B", "I;16L", "I;16N", "F")
+
+
+def to_rgb(img: PILImage.Image) -> PILImage.Image:
+    """Convert a PIL image to 8-bit RGB, downscaling high-bit-depth sources.
+
+    Pillow's direct .convert("RGB") on 16-bit modes (e.g. a 16-bit grayscale
+    TIFF scan, mode "I;16") clamps every value above 255 to white instead of
+    rescaling, producing a blank thumbnail. Map the 16-bit range down to 8 bits
+    (high byte) first; ordinary 8-bit images pass straight through unchanged.
+    """
+    if img.mode in _HIGH_DEPTH_MODES:
+        img = img.convert("I").point(lambda v: v * (1 / 256)).convert("L")
+    return img.convert("RGB")
 
 
 class ImageReferenceProcessor(InlineProcessor):
@@ -163,74 +182,91 @@ def render_markdown_safe(text):
     return sanitized
 
 
-def get_confidence_breakdown():
+# Plain-language bearings for a Georeference.direction (0-359, 0 = north).
+# Sixteen points would be more precise than a georeference usually is; eight
+# is the resolution a sentence can carry ("facing north-east").
+COMPASS_POINTS = (
+    "north",
+    "north-east",
+    "east",
+    "south-east",
+    "south",
+    "south-west",
+    "west",
+    "north-west",
+)
+
+
+def compass_label(degrees):
+    """Name the bearing ``degrees`` points at: "north-east" for 47.
+
+    None in, None out, so callers can render the direction clause only
+    when there is a direction to render.
+    """
+    if degrees is None:
+        return None
+    # Modulo after rounding, not before: 359 rounds up to the 8th octant,
+    # which is north again rather than an off-the-end index.
+    return COMPASS_POINTS[round(degrees / 45) % 8]
+
+
+def _public_collection_stats(region=None):
+    """Stats rows for publicly visible collections.
+
+    Sitewide these are CollectionStats rows; for a region they are that
+    region's CollectionRegionStats rows, which already roll every image up
+    its P131 chain, so filtering on ``region`` alone covers the region and
+    everything inside it. Both tables count non-public collections and
+    sources too, so visibility is applied here, at read time.
+    """
+    from .models import CollectionRegionStats, CollectionStats
+
+    if region is None:
+        rows = CollectionStats.objects.all()
+    else:
+        rows = CollectionRegionStats.objects.filter(region=region)
+    return rows.filter(collection__public=True, collection__source__public=True)
+
+
+def get_confidence_breakdown(region=None):
     """
     Get per-confidence image counts, avoiding double-counting from-above images.
 
-    For aerial images, uses the aerial georeference confidence; for non-aerial
-    images, uses the point georeference confidence.  Each image is counted
-    exactly once under its most-recent georeference's confidence level (or
-    ``not_georeferenced`` if it has none).
+    Reads the denormalized CollectionStats table (maintained eagerly by
+    signals), or CollectionRegionStats when ``region`` is given. Each image is
+    counted exactly once under its most-recent georeference's confidence
+    level (or ``not_georeferenced`` if it has none).
 
     Returns:
         dict with keys ``not_georeferenced``, ``low``, ``medium``, ``high``,
         each mapping to an integer count.
     """
-    query = """
-    WITH point_georefs AS (
-        SELECT
-            g.image_id,
-            g.confidence,
-            ROW_NUMBER() OVER (PARTITION BY g.image_id ORDER BY g.georeferenced_at DESC) as rn
-        FROM images_georeference g
-    ),
-    aerial_georefs AS (
-        SELECT
-            ag.image_id,
-            ag.confidence,
-            ROW_NUMBER() OVER (PARTITION BY ag.image_id ORDER BY ag.georeferenced_at DESC) as rn
-        FROM images_aerialgeoreference ag
+    agg = _public_collection_stats(region).aggregate(
+        total=Coalesce(Sum(F("total_images") - F("will_not_georef_images")), 0),
+        low=Coalesce(Sum("georeferenced_low"), 0),
+        medium=Coalesce(Sum("georeferenced_medium"), 0),
+        high=Coalesce(Sum("georeferenced_high"), 0),
     )
-    SELECT
-        COALESCE(
-            CASE
-                WHEN img.aerial = TRUE AND ag.confidence IS NOT NULL THEN ag.confidence
-                WHEN img.aerial = FALSE AND pg.confidence IS NOT NULL THEN pg.confidence
-                ELSE 'not_georeferenced'
-            END
-        ) as confidence_level,
-        COUNT(DISTINCT img.id) as count
-    FROM images_image img
-    INNER JOIN images_collection col ON img.collection_id = col.id
-    INNER JOIN images_source src ON col.source_id = src.id
-    LEFT JOIN aerial_georefs ag ON img.id = ag.image_id AND ag.rn = 1
-    LEFT JOIN point_georefs pg ON img.id = pg.image_id AND pg.rn = 1
-    WHERE img.duplicate_of_id IS NULL
-      AND img.will_not_georef = FALSE
-      AND col.public = TRUE
-      AND src.public = TRUE
-    GROUP BY confidence_level
-    """
-
-    with connection.cursor() as cursor:
-        cursor.execute(query)
-        rows = cursor.fetchall()
-
-    breakdown = {"not_georeferenced": 0, "low": 0, "medium": 0, "high": 0}
-    for confidence_level, count in rows:
-        if confidence_level in breakdown:
-            breakdown[confidence_level] = count
-
-    return breakdown
+    georeferenced = agg["low"] + agg["medium"] + agg["high"]
+    return {
+        "not_georeferenced": agg["total"] - georeferenced,
+        "low": agg["low"],
+        "medium": agg["medium"],
+        "high": agg["high"],
+    }
 
 
-def get_overall_stats():
+def get_overall_stats(region=None):
     """
     Get overall site statistics for images.
 
     Calculates totals for sources, collections, images, and georeferenced images.
     Excludes duplicates and images marked as will_not_georef from totals.
     Includes both point georeferences and aerial georeferences.
+
+    With ``region``, every figure is scoped to that region and the regions
+    inside it: images by their effective region, and sources/collections to
+    those that hold at least one such image.
 
     Returns:
         dict: Statistics containing:
@@ -242,60 +278,32 @@ def get_overall_stats():
     """
     from .models import Collection, Source
 
-    # Use raw SQL query for accurate image counts (same logic as stats view)
-    query = """
-    WITH point_georefs AS (
-        SELECT
-            g.image_id,
-            g.confidence,
-            ROW_NUMBER() OVER (PARTITION BY g.image_id ORDER BY g.georeferenced_at DESC) as rn
-        FROM images_georeference g
-    ),
-    aerial_georefs AS (
-        SELECT
-            ag.image_id,
-            ag.confidence,
-            ROW_NUMBER() OVER (PARTITION BY ag.image_id ORDER BY ag.georeferenced_at DESC) as rn
-        FROM images_aerialgeoreference ag
+    rows = _public_collection_stats(region)
+    agg = rows.aggregate(
+        total=Coalesce(Sum(F("total_images") - F("will_not_georef_images")), 0),
+        georeferenced=Coalesce(
+            Sum(
+                F("georeferenced_low")
+                + F("georeferenced_medium")
+                + F("georeferenced_high")
+            ),
+            0,
+        ),
     )
-    SELECT
-        COALESCE(
-            CASE
-                WHEN img.aerial = TRUE AND ag.confidence IS NOT NULL THEN ag.confidence
-                WHEN img.aerial = FALSE AND pg.confidence IS NOT NULL THEN pg.confidence
-                ELSE 'not_georeferenced'
-            END
-        ) as confidence_level,
-        COUNT(DISTINCT img.id) as count
-    FROM images_image img
-    INNER JOIN images_collection col ON img.collection_id = col.id
-    INNER JOIN images_source src ON col.source_id = src.id
-    LEFT JOIN aerial_georefs ag ON img.id = ag.image_id AND ag.rn = 1
-    LEFT JOIN point_georefs pg ON img.id = pg.image_id AND pg.rn = 1
-    WHERE img.duplicate_of_id IS NULL
-      AND img.will_not_georef = FALSE
-      AND col.public = TRUE
-      AND src.public = TRUE
-    GROUP BY confidence_level
-    """
+    total_images = agg["total"]
+    georeferenced_count = agg["georeferenced"]
 
-    with connection.cursor() as cursor:
-        cursor.execute(query)
-        confidence_results = cursor.fetchall()
-
-    # Parse query results
-    total_images = 0
-    georeferenced_count = 0
-
-    for confidence_level, count in confidence_results:
-        total_images += count
-        if confidence_level in ("low", "medium", "high"):
-            georeferenced_count += count
-
-    total_sources = Source.objects.filter(public=True).count()
-    total_collections = Collection.objects.filter(
-        public=True, source__public=True
-    ).count()
+    if region is None:
+        total_sources = Source.objects.filter(public=True).count()
+        total_collections = Collection.objects.filter(
+            public=True, source__public=True
+        ).count()
+    else:
+        # A (collection, region) row lingers at zero for a while after its
+        # last image leaves, so count only rows that still hold images.
+        populated = rows.filter(total_images__gt=0)
+        total_sources = populated.values("collection__source").distinct().count()
+        total_collections = populated.values("collection").distinct().count()
 
     georeferenced_percentage = (
         round((georeferenced_count / total_images * 100), 1) if total_images > 0 else 0
@@ -345,7 +353,10 @@ class R2Uploader:
                 break
             except ssl.SSLError:
                 if attempt < 2:
-                    logger.warning("SSLError creating S3 client, retrying (attempt %d/3)", attempt + 1)
+                    logger.warning(
+                        "SSLError creating S3 client, retrying (attempt %d/3)",
+                        attempt + 1,
+                    )
                     time.sleep(0.1 * (attempt + 1))
                 else:
                     raise
@@ -589,7 +600,9 @@ class R2Uploader:
         except ClientError as e:
             raise R2UploaderError(f"Failed to delete R2 objects: {e}")
 
-    def upload_original(self, image_id, source_url, timeout=30, in_tqdm=False, max_retries=3):
+    def upload_original(
+        self, image_id, source_url, timeout=30, in_tqdm=False, max_retries=3
+    ):
         """
         Download a file from URL and upload to R2 at images/<ID>/original.<ext>.
 
@@ -624,12 +637,11 @@ class R2Uploader:
                 break
             except requests.RequestException as e:
                 status = e.response.status_code if e.response is not None else None
-                is_retryable = (
-                    isinstance(e, (requests.ConnectionError, requests.Timeout))
-                    or (status is not None and 500 <= status < 600)
-                )
+                is_retryable = isinstance(
+                    e, (requests.ConnectionError, requests.Timeout)
+                ) or (status is not None and 500 <= status < 600)
                 if attempt + 1 < max_retries and is_retryable:
-                    delay = 2 ** attempt
+                    delay = 2**attempt
                     _print(
                         f"  Download failed (attempt {attempt + 1}/{max_retries}, "
                         f"retrying in {delay}s): {e}"

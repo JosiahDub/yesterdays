@@ -3,6 +3,7 @@ import Sortable from "sortablejs";
 
 import "../../styles/components/autocomplete.css";
 import "../../styles/components/subject-cards.css";
+import { escapeHtml, highlight } from "./multi_select_autocomplete";
 
 /**
  * Initialize the subject editor component
@@ -259,24 +260,37 @@ export function initSubjectEditor() {
         keys: ["title"],
         cache: false,
       },
+      // The list scrolls (see autocomplete.css), so show the server's full page.
+      resultsList: {
+        maxResults: 15,
+      },
       resultItem: {
-        highlight: true,
         element: (item, data) => {
           item.style =
             "display: flex; justify-content: space-between; align-items: center;";
-          let description = data.value.description
-            ? data.value.description.substring(0, 40) + "..."
+          // Titles and descriptions come from Wikidata, which anyone can
+          // edit: escape everything (data.match is escaped by highlight()).
+          const description = data.value.description
+            ? escapeHtml(data.value.description.substring(0, 40)) + "..."
+            : "";
+          // Set when the query hit a Wikidata alias rather than the title.
+          const alias = data.value.matched_alias
+            ? ` <small class="text-muted">aka ${escapeHtml(data.value.matched_alias)}</small>`
             : "";
           item.innerHTML = `
             <span style="text-overflow: ellipsis; white-space: nowrap; overflow: hidden;">
-                ${data.match} <small class="text-muted ms-2">${description}</small>
+                ${data.match}${alias} <small class="text-muted ms-2">${description}</small>
             </span>
-            <span style="display: flex; align-items: center; font-size: 13px; font-weight: 100; text-transform: uppercase; color: rgba(0,0,0,.5);">
-                ${data.value.wikidata_id || ""}
+            <span class="text-muted" style="display: flex; align-items: center; font-size: 13px; font-weight: 100; text-transform: uppercase;">
+                ${escapeHtml(data.value.wikidata_id || "")}
             </span>`;
         },
       },
       threshold: 2,
+      // The server does the (fuzzy) filtering and ranking; never drop or
+      // reorder results client-side. <mark> literal substring hits;
+      // typo-only hits render as plain (escaped) text.
+      searchEngine: highlight,
       events: {
         input: {
           selection: (event) => {
@@ -411,10 +425,7 @@ export function initSubjectEditor() {
     const csrfToken = document.querySelector(
       '[name="csrfmiddlewaretoken"]',
     )?.value;
-    const url = urls.setRepresentativePattern.replace(
-      "/0/",
-      `/${subjectId}/`,
-    );
+    const url = urls.setRepresentativePattern.replace("/0/", `/${subjectId}/`);
 
     starButton.disabled = true;
     const originalIcon = starButton.innerHTML;
@@ -440,24 +451,20 @@ export function initSubjectEditor() {
       .then((data) => {
         if (data.success) {
           showAlert("success", data.message);
-          // Update star button styles: this one becomes active, others reset
-          document.querySelectorAll(`.set-representative[data-subject-id="${subjectId}"]`).forEach((btn) => {
-            btn.classList.remove("btn-warning");
-            btn.classList.add("btn-outline-secondary");
-          });
-          starButton.classList.remove("btn-outline-secondary");
-          starButton.classList.add("btn-warning");
+          const card = starButton.closest(".subject-card");
+          // Hide the "set representative" option now that this image is the representative
+          starButton.closest("li")?.remove();
 
           // Swap thumbnail in the subject card
-          if (data.thumbnail) {
-            const card = starButton.closest(".subject-card");
+          if (data.thumbnail && card) {
             const existingImg = card.querySelector(".card-img-top");
             if (existingImg) {
               if (existingImg.tagName === "IMG") {
                 existingImg.src = data.thumbnail;
               } else {
                 // Replace placeholder div with an img inside a link
-                const subjectUrl = card.querySelector(".card-body a")?.href || "#";
+                const subjectUrl =
+                  card.querySelector(".card-body a")?.href || "#";
                 const link = document.createElement("a");
                 link.href = subjectUrl;
                 link.className = "d-block";
@@ -472,7 +479,10 @@ export function initSubjectEditor() {
       })
       .catch((error) => {
         console.error("Error:", error);
-        showAlert("danger", `Error setting representative image: ${error.message}`);
+        showAlert(
+          "danger",
+          `Error setting representative image: ${error.message}`,
+        );
       })
       .finally(() => {
         starButton.disabled = false;

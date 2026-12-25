@@ -5,13 +5,17 @@
 
 A Django web application for georeferencing historical images.
 
-[Check out the live site](https://yesterdays.maprva.org), or [read our documentation](https://docs.yesterdays.maprva.org/).
+[Check out the live site](https://yesterdays.today), or [read our documentation](https://docs.yesterdays.today/).
 
 ## Development
 
-Please see our documentation pages for [developing](https://docs.yesterdays.maprva.org/development/) and [deploying](https://docs.yesterdays.maprva.org/deployment/) Yesterdays.
+We welcome anyone who wishes to contribute code to Yesterdays, or build their own applications atop our API.
+Please start with our [documentation for contributors](https://docs.yesterdays.today/dev/contributing/), and feel free to [reach out](https://docs.yesterdays.today/contact) with any questions.
 
 ## License
 
-Yesterdays is released under AGPLv3 or any later version.
+This repository is released under AGPLv3 or any later version.
 Please see [LICENSE.md](LICENSE.md) for more information.
+
+Content on Yesterdays is distributed under a variety of licenses.
+These are discussed in our [data licensing documentation](https://docs.yesterdays.today/licenses/).

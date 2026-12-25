@@ -1,0 +1,149 @@
+{% extends 'base.html' %}
+{% load django_vite %}
+
+{% block title %}Edit Queued Image – Yesterdays{% endblock %}
+
+{% block extra_js %}
+{% vite_asset 'assets/js/pages/featured_image_edit.js' %}
+{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+    <div class="col-12 col-lg-8">
+        <nav aria-label="breadcrumb" class="mb-3">
+            <ol class="breadcrumb mb-0">
+                <li class="breadcrumb-item"><a href="{% url 'images:featured_image_queue' %}">Image of the Day Queue</a></li>
+                <li class="breadcrumb-item active" aria-current="page">Edit</li>
+            </ol>
+        </nav>
+
+        <div class="card">
+            <div class="card-header">
+                <h5 class="mb-0"><i class="fas fa-calendar-day me-2"></i>Edit Queued Image</h5>
+            </div>
+            <div class="card-body">
+                <!-- Read-only context about the entry -->
+                <div class="d-flex align-items-center mb-4">
+                    {% if entry.image.thumbnail or entry.image.permalink %}
+                    <img src="{{ entry.image.thumbnail|default:entry.image.permalink }}"
+                         alt="{{ entry.image.title }}"
+                         class="rounded me-3"
+                         style="width: 80px; height: 80px; object-fit: cover;">
+                    {% endif %}
+                    <div>
+                        <a href="{{ entry.image.get_absolute_url }}" class="h6 d-block mb-1">{{ entry.image.title }}</a>
+                        <div class="text-muted small">
+                            {{ entry.day|date:"l, F j, Y" }}
+                            {% if entry.locked %}
+                            <span class="badge bg-warning text-dark ms-1"><i class="fas fa-lock me-1"></i>Locked</span>
+                            {% endif %}
+                        </div>
+                        <!-- Region is fixed for the life of an entry: moving one
+                             between queues would have to vacate one region's days
+                             and ripple another's. Remove and requeue instead. -->
+                        <div class="text-muted small">
+                            <i class="fas fa-map-marker-alt me-1"></i>{{ entry.region.long_name }}
+                        </div>
+                    </div>
+                </div>
+
+                <form method="post">
+                    {% csrf_token %}
+
+                    <div class="mb-3 form-check form-switch">
+                        <input class="form-check-input" type="checkbox" role="switch" id="featured-image-locked" name="locked" {% if entry.locked %}checked{% endif %}>
+                        <label class="form-check-label" for="featured-image-locked">
+                            <i class="fas fa-lock me-1"></i>Lock to a specific day
+                        </label>
+                        <div class="form-text">Locked images stay on their day and don't shift when the queue changes. Unlocking frees the image from a specific date and returns it to the flow.</div>
+                    </div>
+
+                    <div class="mb-3">
+                        <label for="featured-image-day" class="form-label">Date</label>
+                        <input type="date" class="form-control" id="featured-image-day" name="day"
+                               value="{{ entry.day|date:'Y-m-d' }}"
+                               {% if not entry.locked %}disabled{% endif %}>
+                        <div class="form-text">The day this image is pinned to. Available only while locked.</div>
+                    </div>
+
+                    <div class="mb-3">
+                        <label for="featured-image-note" class="form-label">Note <span class="text-muted">(optional)</span></label>
+                        <textarea class="form-control" id="featured-image-note" name="note" rows="3" maxlength="500"
+                                  placeholder="Add an optional note about this entry...">{{ entry.note|default:'' }}</textarea>
+                    </div>
+
+                    <div class="mb-4">
+                        <label for="featured-image-user-search" class="form-label">Quoted user <span class="text-muted">(optional)</span></label>
+                        <div class="position-relative">
+                            <span class="position-absolute top-50 translate-middle-y d-flex align-items-center" style="left: 0.5rem; pointer-events: none; z-index: 5;">
+                                {% with avatar=entry.user.get_profile_picture_url %}
+                                <img id="featured-image-user-avatar" src="{{ avatar|default:'' }}" alt=""
+                                     class="rounded-circle" style="height: 1.5em; width: 1.5em; object-fit: cover;{% if not avatar %}display: none;{% endif %}">
+                                <!-- The icon is wrapped in a span the JS toggles: FontAwesome's
+                                     SVG mode replaces the inner <i>, so toggling the <i> directly
+                                     would target a stale, detached element. The span survives. -->
+                                <span id="featured-image-user-avatar-fallback" class="align-items-center justify-content-center"
+                                      style="width: 1.5em; height: 1.5em;{% if avatar or not entry.user %}display: none;{% else %}display: inline-flex;{% endif %}">
+                                    <i class="fas fa-user-circle text-muted" style="font-size: 1.5em;"></i>
+                                </span>
+                                {% endwith %}
+                            </span>
+                            <input type="text" class="form-control" id="featured-image-user-search"
+                                   {% if entry.user %}style="padding-left: 2.25rem;"{% endif %}
+                                   data-autocomplete-url="{% url 'images:featured_image_user_autocomplete' %}"
+                                   placeholder="Search by name or username..."
+                                   value="{% if entry.user %}{{ entry.user.get_display_name }}{% endif %}"
+                                   autocomplete="off">
+                        </div>
+                        <input type="hidden" id="featured-image-user-id" name="user_id" value="{% if entry.user %}{{ entry.user.id }}{% endif %}">
+                        <div class="form-text">
+                            The note above will be publicly attributed to this user.<br>
+                            Start typing to search for a user.
+                            <button type="button" class="btn btn-link btn-sm p-0 align-baseline" id="featured-image-user-clear">Clear assignment</button>
+                        </div>
+                    </div>
+
+                    <div class="d-flex flex-column flex-sm-row justify-content-sm-between align-items-stretch align-items-sm-center gap-2">
+                        <button type="button" class="btn btn-outline-danger order-2 order-sm-1" data-bs-toggle="modal" data-bs-target="#deleteFromQueueModal">
+                            <i class="fas fa-trash me-1"></i>Delete From Queue
+                        </button>
+                        <div class="d-flex flex-column flex-sm-row gap-2 order-1 order-sm-2">
+                            <a href="{% url 'images:featured_image_queue' %}" class="btn btn-secondary">Cancel</a>
+                            <button type="submit" class="btn btn-primary">
+                                <i class="fas fa-save me-1"></i>Save Changes
+                            </button>
+                        </div>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Delete confirmation modal -->
+<div class="modal fade" id="deleteFromQueueModal" tabindex="-1">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">Remove from queue?</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <p class="mb-0">
+                    Remove <strong>{{ entry.image.title }}</strong> from the Featured Image queue?
+                    The upcoming images will shift to fill the gap. This does not delete the image itself.
+                </p>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <form method="post" action="{% url 'images:featured_image_delete' entry.pk %}" class="m-0">
+                    {% csrf_token %}
+                    <button type="submit" class="btn btn-danger">
+                        <i class="fas fa-trash me-1"></i>Delete From Queue
+                    </button>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

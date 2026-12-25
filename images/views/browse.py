@@ -1,16 +1,39 @@
-from django.contrib.gis.geos import Point
-from django.core.paginator import Page, Paginator
-from django.db.models import Avg, Case, Count, IntegerField, Q, Value, When
-from django.shortcuts import get_object_or_404, render
+from operator import attrgetter
+from urllib.parse import urlencode
 
+from django.contrib.gis.geos import Point
+from django.contrib.postgres.search import TrigramWordSimilarity
+from django.core.paginator import Page, Paginator
+from django.db.models import (
+    Avg,
+    Case,
+    Count,
+    F,
+    IntegerField,
+    Q,
+    Sum,
+    Value,
+    When,
+)
+from django.db.models.functions import Greatest, Lower
+from django.http import JsonResponse
+from django.shortcuts import get_object_or_404, render
+from django.urls import reverse
+
+from regions.context_processors import get_current_region
+from regions.models import Region
+
+from ..contributors import get_top_georeferencers
 from ..models import (
     Collection,
+    CollectionRegionStats,
     Image,
     ImageRating,
     Source,
     TopRatedImageView,
 )
-from ..utils import get_overall_stats, render_markdown_safe
+from ..utils import _public_collection_stats, get_overall_stats, render_markdown_safe
+from .search.filters import parse_id_list
 
 
 def apply_image_filters(request, queryset):
@@ -86,7 +109,7 @@ def apply_image_filters(request, queryset):
         filter_conditions = Q()
 
         if "georeferenced" in georeference_status:
-            filter_conditions |= Q(georeferences__isnull=False) | Q(
+            filter_conditions |= Q(aerial=False, georeferences__isnull=False) | Q(
                 aerial=True, aerial_georeferences__isnull=False
             )
 
@@ -111,52 +134,76 @@ def apply_image_filters(request, queryset):
     return queryset
 
 
+def _browse_sources_stats(region=None):
+    """Read per-source and overall counts, optionally scoped to a region.
+
+    The denormalized stats table is maintained eagerly by signal handlers,
+    so these are cheap sums over a few hundred rows at most.
+    """
+    rows = _public_collection_stats(region)
+    if region is not None:
+        rows = rows.filter(total_images__gt=0)
+    per_source = rows.values("collection__source").annotate(
+        collections=Count("collection"),
+        total=Sum("total_images"),
+        georeferenced=Sum(
+            F("georeferenced_low") + F("georeferenced_medium") + F("georeferenced_high")
+        ),
+        will_not_georef=Sum("will_not_georef_images"),
+    )
+    return {
+        "by_source": {row["collection__source"]: row for row in per_source},
+        "overall": get_overall_stats(region),
+    }
+
+
 def browse_sources(request):
-    """Browse all public sources"""
+    """Browse public sources, scoped to the navbar region when selected."""
+    total_source_count = Source.objects.filter(public=True).count()
     sources = (
         Source.objects.filter(public=True)
-        .prefetch_related("collections")
+        .annotate(
+            public_collections_count=Count(
+                "collections", filter=Q(collections__public=True)
+            )
+        )
         .order_by("name")
     )
 
-    # Add statistics for each source (only from public collections)
+    region = get_current_region(request)
+    stats = _browse_sources_stats(region)
+    if region is not None:
+        sources = sources.filter(pk__in=stats["by_source"])
+    sources = list(sources)
+
     for source in sources:
-        # Count only public collections for this source
-        source.public_collections_count = source.collections.filter(public=True).count()
-
-        source.total_images = Image.objects.filter(
-            collection__source=source,
-            collection__public=True,
-            duplicate_of__isnull=True,
-            will_not_georef=False,
-        ).count()
-        # Count images as georeferenced if they have point georeferences
-        # OR aerials with polygon georeferences
-        source.georeferenced_images = (
-            Image.objects.filter(
-                collection__source=source,
-                collection__public=True,
-                duplicate_of__isnull=True,
-                will_not_georef=False,
-            )
-            .filter(
-                Q(georeferences__isnull=False)
-                | Q(aerial=True, aerial_georeferences__isnull=False)
-            )
-            .distinct()
-            .count()
+        row = stats["by_source"].get(source.id)
+        if region is not None:
+            source.public_collections_count = row["collections"]
+        source.total_images = row["total"] if row else 0
+        source.georeferenced_images = row["georeferenced"] if row else 0
+        source.will_not_georef_images = row["will_not_georef"] if row else 0
+        source.pending_images = (
+            source.total_images
+            - source.georeferenced_images
+            - source.will_not_georef_images
         )
-        source.pending_images = source.total_images - source.georeferenced_images
 
-    # Get overall statistics using shared utility function
-    overall_stats = get_overall_stats()
+    # Largest archives first — in the selected region when there is one, since
+    # total_images is regional then. Python's stable sort keeps the alphabetical
+    # ordering from the queryset for sources with equal image counts.
+    sources.sort(key=lambda source: -source.total_images)
 
-    # Get top-rated image from entire site for Open Graph metadata
-    top_rated_entry = (
-        TopRatedImageView.objects.all()
-        .order_by("-sort_value", "-avg_rating", "-vote_count", "image_id")
-        .first()
-    )
+    overall_stats = stats["overall"]
+
+    top_rated_entries = TopRatedImageView.objects.all()
+    if region is not None:
+        top_rated_entries = top_rated_entries.filter(
+            image_id__in=Image.objects.in_region(region).values("pk")
+        )
+    top_rated_entry = top_rated_entries.order_by(
+        "-sort_value", "-avg_rating", "-vote_count", "image_id"
+    ).first()
     top_rated_image = None
     if top_rated_entry:
         top_rated_image = Image.objects.select_related("collection__source").get(
@@ -165,6 +212,8 @@ def browse_sources(request):
 
     context = {
         "sources": sources,
+        "browse_region": region,
+        "total_source_count": total_source_count,
         "overall_stats": overall_stats,
         "top_rated_image": top_rated_image,
     }
@@ -172,53 +221,59 @@ def browse_sources(request):
 
 
 def source_detail(request, slug):
-    """Detail view for a specific source showing its public collections"""
+    """Public collections and counts in the selected region, or a global fallback."""
     source = get_object_or_404(Source, slug=slug, public=True)
-    collections = source.collections.filter(public=True)
-
-    # Add statistics for each collection
-    for collection in collections:
-        collection.total_images = collection.images.filter(
-            duplicate_of__isnull=True
-        ).count()
-        collection.georeferenced_images = (
-            collection.images.filter(
-                duplicate_of__isnull=True, georeferences__isnull=False
+    collections = list(source.collections.filter(public=True).select_related("stats"))
+    total_collection_count = len(collections)
+    region = get_current_region(request)
+    regional_stats = {}
+    if region is not None:
+        regional_stats = {
+            row.collection_id: row
+            for row in CollectionRegionStats.objects.filter(
+                region=region,
+                collection__source=source,
+                collection__public=True,
+                total_images__gt=0,
             )
-            .distinct()
-            .count()
-        )
-        will_not_georef_images = collection.images.filter(
-            duplicate_of__isnull=True, will_not_georef=True
-        ).count()
-        collection.pending_images = (
-            collection.total_images
-            - collection.georeferenced_images
-            - will_not_georef_images
-        )
+        }
+    region_fallback = region is not None and not regional_stats
+    if region_fallback:
+        region = None
+    if region is not None:
+        collections = [c for c in collections if c.pk in regional_stats]
 
-    # Overall source statistics (only from public collections, excluding duplicates)
-    total_images = Image.objects.filter(
-        collection__source=source, collection__public=True, duplicate_of__isnull=True
-    ).count()
-    georeferenced_images = (
-        Image.objects.filter(
-            collection__source=source,
-            collection__public=True,
-            duplicate_of__isnull=True,
-            georeferences__isnull=False,
+    # Attach per-collection statistics from the denormalized stats table, and
+    # sum them for the source-level totals
+    total_images = 0
+    georeferenced_images = 0
+    will_not_georef_images = 0
+    for collection in collections:
+        stats = (
+            regional_stats[collection.pk]
+            if region is not None
+            else getattr(collection, "stats", None)
         )
-        .distinct()
-        .count()
+        collection.total_images = stats.total_images if stats else 0
+        collection.georeferenced_images = stats.georeferenced_images if stats else 0
+        collection.will_not_georef_images = stats.will_not_georef_images if stats else 0
+        collection.pending_images = stats.pending_images if stats else 0
+        total_images += collection.total_images
+        georeferenced_images += collection.georeferenced_images
+        will_not_georef_images += collection.will_not_georef_images
+
+    # Largest collections first — in the selected region when there is one, since
+    # total_images is regional then. Python's stable sort keeps the alphabetical
+    # ordering from the queryset for collections with equal image counts.
+    collections.sort(key=lambda collection: -collection.total_images)
+
+    preview_images = Image.objects.filter(
+        collection__source=source, collection__public=True
     )
-
-    # Get top-rated image for Open Graph metadata
+    if region is not None:
+        preview_images = preview_images.in_region(region)
     top_rated_entry = (
-        TopRatedImageView.objects.filter(
-            image_id__in=Image.objects.filter(
-                collection__source=source, collection__public=True
-            ).values_list("id", flat=True)
-        )
+        TopRatedImageView.objects.filter(image_id__in=preview_images.values("pk"))
         .order_by("-sort_value", "-avg_rating", "-vote_count", "image_id")
         .first()
     )
@@ -236,21 +291,23 @@ def source_detail(request, slug):
     context = {
         "source": source,
         "collections": collections,
+        "browse_region": region,
+        "region_fallback": region_fallback,
+        # `collections` is a list, so the template can't call .count on it
+        "collection_count": len(collections),
+        "total_collection_count": total_collection_count,
         "total_images": total_images,
         "georeferenced_images": georeferenced_images,
-        "pending_images": total_images
-        - georeferenced_images
-        - Image.objects.filter(
-            collection__source=source,
-            collection__public=True,
-            duplicate_of__isnull=True,
-            will_not_georef=True,
-        ).count(),
+        "pending_images": total_images - georeferenced_images - will_not_georef_images,
+        "will_not_georef_images": will_not_georef_images,
         "completion_percentage": (georeferenced_images / total_images * 100)
         if total_images > 0
         else 0,
         "top_rated_image": top_rated_image,
         "rendered_description": rendered_description,
+        "georeferencers": get_top_georeferencers(
+            [collection.pk for collection in collections], region
+        ),
     }
     return render(request, "images/source_detail.html", context)
 
@@ -259,38 +316,38 @@ def collection_detail(request, source_slug, collection_slug):
     """Detail view for a specific public collection"""
     source = get_object_or_404(Source, slug=source_slug, public=True)
     collection = get_object_or_404(
-        Collection, source=source, slug=collection_slug, public=True
+        Collection.objects.select_related("stats", "region", "source__region"),
+        source=source,
+        slug=collection_slug,
+        public=True,
     )
 
-    # Get filter parameters from URL
-    georeference_status = (
-        request.GET.get("georeference_status", "").split(",")
-        if request.GET.get("georeference_status")
-        else []
-    )
-    start_year = request.GET.get("start_year")
-    end_year = request.GET.get("end_year")
-    with_subjects = (
-        request.GET.get("with_subjects", "").split(",")
-        if request.GET.get("with_subjects")
-        else []
-    )
-    without_subjects = (
-        request.GET.get("without_subjects", "").split(",")
-        if request.GET.get("without_subjects")
-        else []
-    )
-    no_subjects = request.GET.get("no_subjects") == "true"
+    region = get_current_region(request)
+    stats = getattr(collection, "stats", None)
+    total_collection_images = stats.total_images if stats else 0
+    region_fallback = False
+    if region is not None:
+        regional_stats = CollectionRegionStats.objects.filter(
+            collection=collection, region=region, total_images__gt=0
+        ).first()
+        if regional_stats is None:
+            region_fallback = True
+            region = None
+        else:
+            stats = regional_stats
+
+    scoped_images = collection.images.filter(duplicate_of__isnull=True)
+    if region is not None:
+        scoped_images = scoped_images.in_region(region)
 
     # Sort images: georeferenced images second-to-last, "will not reference" images at the end
     # Exclude duplicate images from the collection view
     images = (
-        collection.images.filter(duplicate_of__isnull=True)
-        .prefetch_related("subjects")
+        scoped_images.prefetch_related("subjects")
         .annotate(
             has_georeference=Case(
                 When(
-                    Q(georeferences__isnull=False)
+                    Q(aerial=False, georeferences__isnull=False)
                     | Q(aerial=True, aerial_georeferences__isnull=False),
                     then=Value(1),
                 ),
@@ -301,76 +358,11 @@ def collection_detail(request, source_slug, collection_slug):
         .order_by("will_not_georef", "has_georeference", "id")
     )
 
-    # Apply year filtering
-    if start_year:
-        try:
-            start_year_int = int(start_year)
-            images = images.filter(
-                Q(fuzzy_start_decdate__gte=start_year_int)
-                | Q(start_decdate__gte=start_year_int)
-            )
-        except ValueError:
-            pass
-
-    if end_year:
-        try:
-            end_year_int = int(end_year)
-            images = images.filter(
-                Q(fuzzy_end_decdate__lte=end_year_int)
-                | Q(end_decdate__lte=end_year_int)
-            )
-        except ValueError:
-            pass
-
-    # Apply subject filtering
-    if no_subjects:
-        images = images.filter(subjects__isnull=True)
-    elif with_subjects:
-        # Include only images with ALL of these subjects
-        for subject_id in with_subjects:
-            if subject_id:
-                images = images.filter(subjects__id=subject_id)
-    elif without_subjects:
-        # Exclude images with ANY of these subjects
-        images = images.exclude(subjects__id__in=without_subjects)
-
-    # Apply georeference status filtering
-    if georeference_status:
-        # Build the filter conditions based on selected statuses
-        filter_conditions = Q()
-
-        if "georeferenced" in georeference_status:
-            filter_conditions |= Q(georeferences__isnull=False) | Q(
-                aerial=True, aerial_georeferences__isnull=False
-            )
-
-        if "pending" in georeference_status:
-            filter_conditions |= (
-                Q(georeferences__isnull=True)
-                & Q(aerial=False)
-                & Q(will_not_georef=False)
-            )
-
-        if "will_not_georef" in georeference_status:
-            filter_conditions |= Q(will_not_georef=True)
-
-        # Apply the filter if any conditions were added
-        if filter_conditions:
-            images = images.filter(filter_conditions)
-    # Get counts before filtering for statistics
-    all_images = collection.images.filter(duplicate_of__isnull=True)
-    total_images = all_images.distinct().count()
-
-    # Count images as georeferenced if they have point georeferences OR aerials with polygon georeferences
-    georeferenced_images = (
-        all_images.filter(
-            Q(georeferences__isnull=False)
-            | Q(aerial=True, aerial_georeferences__isnull=False)
-        )
-        .distinct()
-        .count()
-    )
-    will_not_georef_images = all_images.filter(will_not_georef=True).count()
+    images = apply_image_filters(request, images)
+    # Statistics describe the regional collection before grid filters.
+    total_images = stats.total_images if stats else 0
+    georeferenced_images = stats.georeferenced_images if stats else 0
+    will_not_georef_images = stats.will_not_georef_images if stats else 0
 
     # Paginate the filtered images for browsing
     paginator = Paginator(images.distinct(), 24)  # 24 images per page for grid layout
@@ -380,9 +372,9 @@ def collection_detail(request, source_slug, collection_slug):
     # Get top-rated image for Open Graph metadata
     top_rated_entry = (
         TopRatedImageView.objects.filter(
-            image_id__in=Image.objects.filter(collection=collection).values_list(
-                "id", flat=True
-            )
+            image_id__in=(
+                scoped_images if region is not None else collection.images.all()
+            ).values("pk")
         )
         .order_by("-sort_value", "-avg_rating", "-vote_count", "image_id")
         .first()
@@ -398,20 +390,153 @@ def collection_detail(request, source_slug, collection_slug):
     if collection.description:
         rendered_description = render_markdown_safe(collection.description)
 
+    georeference_params = {"source": source.slug, "collection": collection.slug}
+    georeference_url = (
+        reverse("images:georeference_interface") + "?" + urlencode(georeference_params)
+    )
+
     context = {
         "source": source,
         "collection": collection,
+        "browse_region": region,
+        "region_fallback": region_fallback,
+        # Where the map starts before zooming to its contents: the browse
+        # region when one applies, else the collection's own (inherited
+        # from its source when unset), rather than the navbar region or the
+        # whole world.
+        "map_view_region": region or collection.effective_region,
+        "georeference_url": georeference_url,
         "page_obj": page_obj,
         "total_images": total_images,
+        "total_collection_images": total_collection_images,
         "georeferenced_images": georeferenced_images,
         "pending_images": total_images - georeferenced_images - will_not_georef_images,
-        "completion_percentage": (georeferenced_images / total_images * 100)
-        if total_images > 0
+        "will_not_georef_images": will_not_georef_images,
+        "completion_percentage": (
+            georeferenced_images / (total_images - will_not_georef_images) * 100
+        )
+        if (total_images - will_not_georef_images) > 0
         else 0,
         "top_rated_image": top_rated_image,
         "rendered_description": rendered_description,
+        "georeferencers": get_top_georeferencers([collection.pk], region),
     }
     return render(request, "images/collection_detail.html", context)
+
+
+# Queries longer than this are rejected, matching the other autocompletes.
+_MAX_COLLECTION_AUTOCOMPLETE_QUERY_LEN = 100
+_COLLECTION_AUTOCOMPLETE_LIMIT = 15
+# Minimum trigram word similarity for a typo-only match.
+_COLLECTION_AUTOCOMPLETE_SIMILARITY_THRESHOLD = 0.3
+_COLLECTION_AUTOCOMPLETE_MIN_FUZZY_LEN = 2
+
+
+def _collection_suggestion(collection, image_count):
+    return {
+        "id": collection.pk,
+        "name": collection.name,
+        "source_name": collection.source.name,
+        "image_count": image_count,
+    }
+
+
+def collection_autocomplete(request):
+    """Public GET returning public collections as a JSON array.
+
+    Backs the collection filter on the search page. Results are scoped to
+    the navbar region: only collections holding at least one image there are
+    offered, and ``image_count`` is the regional count. Without a region,
+    every public collection with images is a candidate.
+
+    - ``q`` matches the collection's name or its source's name, fuzzily. A
+      literal match (exact, then prefix, then substring) on either name always
+      outranks a trigram-only hit, as in ``regions.views.region_autocomplete``.
+    - An empty ``q`` lists the collections with the most images, so the
+      dropdown has something to offer as soon as it opens.
+    - ``ids=1,2,3`` instead looks up those collections' labels, for restoring
+      the selection from a shared URL. It ignores the region, so a link still
+      reads properly after switching regions.
+    """
+    ids_param = request.GET.get("ids")
+    if ids_param is not None:
+        try:
+            ids = parse_id_list(ids_param, "ids")
+        except ValueError as e:
+            return JsonResponse({"error": str(e)}, status=400)
+        collections = (
+            Collection.objects.filter(
+                pk__in=ids[:100], public=True, source__public=True
+            )
+            .select_related("source", "stats")
+            .order_by("source__name", "name")
+        )
+        return JsonResponse(
+            [
+                _collection_suggestion(
+                    collection,
+                    getattr(getattr(collection, "stats", None), "total_images", 0),
+                )
+                for collection in collections
+            ],
+            safe=False,
+        )
+
+    query = request.GET.get("q", "").strip()
+    if len(query) > _MAX_COLLECTION_AUTOCOMPLETE_QUERY_LEN:
+        return JsonResponse([], safe=False)
+
+    rows = (
+        _public_collection_stats(get_current_region(request))
+        .filter(total_images__gt=0)
+        .select_related("collection__source")
+    )
+
+    if not query:
+        rows = rows.order_by("-total_images", "collection__name")
+    else:
+        name = "collection__name"
+        source_name = "collection__source__name"
+        literal = Q(**{f"{name}__icontains": query}) | Q(
+            **{f"{source_name}__icontains": query}
+        )
+        matches = literal
+        if len(query) >= _COLLECTION_AUTOCOMPLETE_MIN_FUZZY_LEN:
+            matches |= Q(similarity__gte=_COLLECTION_AUTOCOMPLETE_SIMILARITY_THRESHOLD)
+        rows = (
+            rows.annotate(
+                similarity=Greatest(
+                    TrigramWordSimilarity(query, name),
+                    TrigramWordSimilarity(query, source_name),
+                ),
+                match_rank=Case(
+                    When(
+                        Q(**{f"{name}__iexact": query})
+                        | Q(**{f"{source_name}__iexact": query}),
+                        then=Value(0),
+                    ),
+                    When(
+                        Q(**{f"{name}__istartswith": query})
+                        | Q(**{f"{source_name}__istartswith": query}),
+                        then=Value(1),
+                    ),
+                    When(literal, then=Value(2)),
+                    default=Value(3),
+                    output_field=IntegerField(),
+                ),
+                lower_name=Lower(name),
+            )
+            .filter(matches)
+            .order_by("match_rank", "-similarity", "-total_images", "lower_name")
+        )
+
+    return JsonResponse(
+        [
+            _collection_suggestion(row.collection, row.total_images)
+            for row in rows[:_COLLECTION_AUTOCOMPLETE_LIMIT]
+        ],
+        safe=False,
+    )
 
 
 def image_list(request):
@@ -458,11 +583,43 @@ def image_list(request):
 
 def image_detail(request, image_id):
     """Display detailed view of an image for georeferencing"""
-    image = get_object_or_404(Image, id=image_id)
+    image = get_object_or_404(
+        Image.objects.select_related(
+            # The region's QID builds the "Region:" link to its homepage.
+            "region__wikidata_item",
+            "collection__region__wikidata_item",
+            "collection__source__region__wikidata_item",
+            "license",
+        ).prefetch_related(
+            "subject_mappings__subject__wikidata_item",
+            # The template and its timeline walk every georeference, aerial
+            # georeference, validation and comment with their users; prefetch
+            # them so the query count doesn't grow with an image's activity.
+            "georeferences__georeferenced_by",
+            "georeferences__validations__validated_by",
+            "aerial_georeferences__georeferenced_by",
+            "aerial_georeferences__validations__validated_by",
+            "comments__commented_by",
+            "duplicates",
+        ),
+        id=image_id,
+    )
 
-    # Get current georeferences (cached HTML is used directly in templates)
-    georeference = image.get_georeference()
-    polygonal_georeference = image.get_aerial_georeference() if image.aerial else None
+    # The most recent georeferences, picked from the prefetched rows rather
+    # than get_georeference()/get_aerial_georeference(), which query again.
+    # The template must use these context variables, not the model methods.
+    georeference = max(
+        image.georeferences.all(), key=attrgetter("georeferenced_at"), default=None
+    )
+    polygonal_georeference = (
+        max(
+            image.aerial_georeferences.all(),
+            key=attrgetter("georeferenced_at"),
+            default=None,
+        )
+        if image.aerial
+        else None
+    )
 
     # Get total count of images in this collection
     total_images_in_collection = image.collection.images.count()
@@ -483,7 +640,7 @@ def image_detail(request, image_id):
 
     context = {
         "image": image,
-        "has_georeference": image.georeferences.exists(),
+        "has_georeference": bool(image.georeferences.all()),
         "georeference": georeference,
         "validations": georeference.validations.all() if georeference else [],
         "polygonal_georeference": polygonal_georeference,
@@ -494,6 +651,13 @@ def image_detail(request, image_id):
         "avg_rating": avg_rating,
         "rating_count": rating_count,
         "user_rating": user_rating,
+        # Only the staff-only "Queue for Image of the Day" modal needs these,
+        # so don't spend the query on everyone else. The default is only a
+        # suggestion: staff may queue an image into any region's queue.
+        "queue_regions": Region.objects.all() if request.user.is_staff else None,
+        "queue_default_region": (
+            image.effective_region if request.user.is_staff else None
+        ),
     }
 
     return render(request, "images/image_detail.html", context)
@@ -507,13 +671,14 @@ def top_rated_images(request):
     # Get optional filters
     source_id = request.GET.get("source")
     collection_id = request.GET.get("collection")
+    region = get_current_region(request)
 
     # Convert page number to offset/limit
     try:
         page_number = int(page_number)
         if page_number < 1:
             page_number = 1
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         page_number = 1
 
     # Start with all view entries
@@ -533,6 +698,12 @@ def top_rated_images(request):
             image_id__in=Image.objects.filter(collection_id=collection_id).values_list(
                 "id", flat=True
             )
+        )
+
+    # Scope to the navbar region (the region and everything inside it).
+    if region is not None:
+        view_entries = view_entries.filter(
+            image_id__in=Image.objects.in_region(region).values_list("id", flat=True)
         )
 
     # Order by rating
@@ -583,20 +754,11 @@ def top_rated_images(request):
     # We already have our page data, so just need to set up the Page object
     page_obj = Page(page_images, page_number, paginator)
 
-    # Calculate statistics from the view
-    stats = TopRatedImageView.objects.aggregate(
-        total_rated=Count("image_id", filter=Q(vote_count__gt=0)),
-        total_unrated=Count("image_id", filter=Q(vote_count=0)),
-    )
-
     # Get top-rated image for Open Graph metadata (first from the ordered list)
     top_rated_image = page_images[0] if page_images else None
 
     context = {
         "page_obj": page_obj,
-        "total_rated": stats["total_rated"],
-        "total_unrated": stats["total_unrated"],
-        "total_images": stats["total_rated"] + stats["total_unrated"],
         "top_rated_image": top_rated_image,
     }
     return render(request, "images/favorites.html", context)
@@ -645,20 +807,21 @@ def browse_aerials(request):
                     ):
                         filtered_image_ids.append(aerial.id)
 
-                # Debug output
-                print(f"Filter point: {filter_point}")
-                print(f"Total aerials before filter: {aerials.count()}")
-                print(f"Filtered image IDs: {filtered_image_ids}")
-
                 # Apply the filter - even if empty list (this will show no results)
                 aerials = aerials.filter(id__in=filtered_image_ids)
                 is_filtered = True
 
-                print(f"Total aerials after filter: {aerials.count()}")
-
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             # Invalid coordinates, ignore filtering
             pass
+
+    # The card grid follows the navbar region by default. A location click is
+    # intentionally global: its point-in-polygon results should show every
+    # aerial that covers the selected spot, regardless of its assigned region.
+    if not is_filtered:
+        region = get_current_region(request)
+        if region is not None:
+            aerials = aerials.in_region(region)
 
     # Sort filtered results by georeference area (smallest to largest) if filtered
     if is_filtered and filter_point:

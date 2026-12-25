@@ -31,7 +31,7 @@
                                 New subject:
                             {% endif %}
                             <a href="{{ introduction.subject.get_absolute_url }}" class="text-decoration-none fw-bold">
-                                {{ introduction.subject.title|capfirst }}
+                                {{ introduction.subject.title }}
                             </a>
                         </h6>
                         <small class="text-muted">
@@ -51,9 +51,9 @@
                     {% endif %}
                 </div>
 
-                {% if introduction.subject.description %}
+                {% if introduction.subject.wikidata_item.description %}
                     <div class="mt-2 p-2 bg-body-secondary rounded small overflow-hidden">
-                        {{ introduction.subject.description|truncatechars:280 }}
+                        {{ introduction.subject.wikidata_item.description|truncatechars:280 }}
                     </div>
                 {% endif %}
             </div>

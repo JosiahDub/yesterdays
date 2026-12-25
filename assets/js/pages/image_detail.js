@@ -8,7 +8,8 @@ import "../../styles/components/image-viewer.css";
 
 // Import components
 import { initSubjectEditor } from "../components/subject_editor.js";
-import { initImageViewer } from "../components/image_viewer.js";
+import { initImageViewer } from "../components/image_viewer";
+import { REGION_MAP_CENTER, REGION_MAP_ZOOM } from "../constants/map";
 
 // Utility function for difficulty badge colors
 function getBootstrapColor(difficulty) {
@@ -63,7 +64,11 @@ document.addEventListener("DOMContentLoaded", function () {
       const zoom = "18";
       mapswapLink.href = `https://mapswap.trailsta.sh/swap/#type=m&url=geo:${lat},${lng};z=${zoom}`;
     } else {
-      mapswapLink.href = `https://mapswap.trailsta.sh/swap/#type=m&url=geo:${config.defaultMapLat},${config.defaultMapLng};z=${config.defaultMapZoom}`;
+      // Not placed yet: the selected region, else the whole world
+      const [lng, lat, zoom] = REGION_MAP_CENTER
+        ? [...REGION_MAP_CENTER, REGION_MAP_ZOOM]
+        : [0, 0, 1];
+      mapswapLink.href = `https://mapswap.trailsta.sh/swap/#type=m&url=geo:${lat},${lng};z=${zoom}`;
     }
   }
 
@@ -554,6 +559,69 @@ document.addEventListener("DOMContentLoaded", function () {
           } else {
             throw new Error(result.data.error || "Error adding comment");
           }
+        })
+        .catch((error) => {
+          console.error("Error:", error);
+          showAlert("danger", `Error: ${error.message}`);
+        })
+        .finally(() => {
+          submitBtn.innerHTML = originalText;
+          submitBtn.disabled = false;
+        });
+    });
+  }
+
+  // Queue for Image of the Day (staff only)
+  const queueFeaturedImageForm = document.getElementById(
+    "queueFeaturedImageForm",
+  );
+  if (queueFeaturedImageForm) {
+    queueFeaturedImageForm.addEventListener("submit", function (e) {
+      e.preventDefault();
+      const formData = new FormData(queueFeaturedImageForm);
+      const region = (formData.get("region") || "").trim();
+      const day = (formData.get("day") || "").trim();
+      const note = (formData.get("note") || "").trim();
+      const quoteMe = formData.get("quote_me") !== null;
+      const csrfToken = formData.get("csrfmiddlewaretoken");
+
+      const submitBtn = queueFeaturedImageForm.querySelector(
+        'button[type="submit"]',
+      );
+      const originalText = submitBtn.innerHTML;
+      submitBtn.innerHTML =
+        '<i class="fas fa-spinner fa-spin me-1"></i>Queuing...';
+      submitBtn.disabled = true;
+
+      fetch(config.urls.queueFeaturedImage, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRFToken": csrfToken,
+        },
+        body: JSON.stringify({
+          region: region,
+          day: day,
+          note: note,
+          quote_me: quoteMe,
+        }),
+      })
+        .then((response) =>
+          response.json().then((data) => ({ ok: response.ok, data: data })),
+        )
+        .then((result) => {
+          if (!result.ok || !result.data.success) {
+            throw new Error(result.data.error || "Error queuing image");
+          }
+          showAlert(
+            "success",
+            result.data.message || "Queued for Image of the Day.",
+          );
+          queueFeaturedImageForm.reset();
+          const modal = bootstrap.Modal.getInstance(
+            document.getElementById("queueFeaturedImageModal"),
+          );
+          if (modal) modal.hide();
         })
         .catch((error) => {
           console.error("Error:", error);

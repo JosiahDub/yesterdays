@@ -7,6 +7,9 @@ router = DefaultRouter()
 router.register("users", views.UserViewSet, basename="user")
 router.register("sources", views.SourceViewSet, basename="source")
 router.register("collections", views.CollectionViewSet, basename="collection")
+router.register(
+    "pre-collections", views.PreCollectionViewSet, basename="pre-collection"
+)
 router.register("images", views.ImageViewSet, basename="image")
 router.register("subjects", views.SubjectViewSet, basename="subject")
 router.register("licenses", views.LicenseViewSet, basename="license")
@@ -40,4 +43,5 @@ urlpatterns = [
     path("activity/", views.activity_view, name="api-activity"),
     path("search/semantic/", views.semantic_search_view, name="api-semantic-search"),
     path("search/text/", views.text_search_view, name="api-text-search"),
+    path("search/in-view/", views.in_view_search_view, name="api-in-view-search"),
 ] + router.urls

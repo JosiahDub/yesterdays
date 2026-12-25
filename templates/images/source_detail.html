@@ -6,7 +6,7 @@
 	<meta property="og:title" content="{{ source.name }}">
 	<meta property="og:type" content="website">
 	<meta property="og:url" content="{{ request.build_absolute_uri }}">
-	<meta property="og:description" content="{% if source.description %}{{ source.description }}{% else %}Archive with {{ collections.count }} collection{{ collections.count|pluralize }} and {{ total_images }} image{{ total_images|pluralize }}.{% endif %}">
+	<meta property="og:description" content="{% if source.description %}{{ source.description }}{% else %}Archive with {{ collection_count }} collection{{ collection_count|pluralize }} and {{ total_images }} image{{ total_images|pluralize }}.{% endif %}">
 	{% if top_rated_image %}
 	<meta property="og:image" content="{{ top_rated_image.thumbnail }}">
 	<meta property="og:image:alt" content="{{ top_rated_image.title }}">
@@ -23,10 +23,6 @@
     .progress {
         border-radius: 3px;
     }
-    .breadcrumb {
-        background: none;
-        padding: 0;
-    }
 </style>
 {% endblock %}
 
@@ -37,6 +33,7 @@
         <!-- Breadcrumb -->
         <nav aria-label="breadcrumb" class="mb-4">
             <ol class="breadcrumb">
+                <li class="breadcrumb-item"><a href="{% url 'home' %}">Home</a></li>
                 <li class="breadcrumb-item"><a href="{% url 'images:browse_sources' %}">Sources</a></li>
                 <li class="breadcrumb-item active">{{ source.name }}</li>
             </ol>
@@ -56,6 +53,11 @@
                         <a href="{{ source.url }}" target="_blank" class="btn btn-outline-primary btn-sm">
                             <i class="fas fa-external-link-alt me-1"></i>Homepage
                         </a>
+                        {% if georeferencers.shown or georeferencers.more_count %}
+                            <div class="mt-3">
+                                {% include 'auth/partials/avatar_stack.html' with people=georeferencers.shown more_count=georeferencers.more_count label='Georeferenced by' %}
+                            </div>
+                        {% endif %}
                     </div>
                     <div class="text-start text-md-end">
                         <div class="btn-group">
@@ -72,35 +74,27 @@
 
         <!-- Statistics -->
         <div class="row mb-4 g-2">
-            <div class="col-6 col-md-3">
-                <div class="card bg-primary text-white">
+            <div class="col-4 col-md-4">
+                <div class="card bg-primary text-white h-100">
                     <div class="card-body text-center py-2">
-                        <div class="h4 mb-0">{{ collections.count }}</div>
+                        <div class="h4 mb-0">{{ collection_count }}</div>
                         <small>Collections</small>
                     </div>
                 </div>
             </div>
-            <div class="col-6 col-md-3">
-                <div class="card bg-info text-white">
+            <div class="col-4 col-md-4">
+                <div class="card bg-info text-white h-100">
                     <div class="card-body text-center py-2">
                         <div class="h4 mb-0">{{ total_images }}</div>
                         <small>Total Images</small>
                     </div>
                 </div>
             </div>
-            <div class="col-6 col-md-3">
-                <div class="card bg-warning text-white">
+            <div class="col-4 col-md-4">
+                <div class="card bg-success text-white h-100">
                     <div class="card-body text-center py-2">
-                        <div class="h4 mb-0">{{ pending_images }}</div>
-                        <small>Available</small>
-                    </div>
-                </div>
-            </div>
-            <div class="col-6 col-md-3">
-                <div class="card bg-success text-white">
-                    <div class="card-body text-center py-2">
-                        <div class="h4 mb-0">{{ georeferenced_images }}</div>
-                        <small>Georeferenced</small>
+                        <div class="h4 mb-0">{{ georeferenced_images|add:will_not_georef_images }}</div>
+                        <small>Done</small>
                     </div>
                 </div>
             </div>
@@ -114,8 +108,8 @@
                         <i class="fas fa-map me-2"></i>Georeferenced Images Map
                     </h5>
                 </div>
-                <div class="card-body">
-                    {% include 'images/partials/map_display.html' with source_id=source.id map_id='source-map' zoom_to_contents=True %}
+                <div class="card-body p-0">
+                    {% include 'images/partials/map_display.html' with source_id=source.id map_id='source-map' zoom_to_contents=True map_region=browse_region ignore_region_view=region_fallback %}
                 </div>
             </div>
         {% endif %}
@@ -124,6 +118,16 @@
         <div class="d-flex justify-content-between align-items-center mb-3">
             <h2><i class="fas fa-folder me-2"></i>Collections</h2>
         </div>
+
+        {% if region_fallback %}
+            <div class="alert alert-info" role="status">
+                {{ source.name }} has no images in your selected region. Showing all images from {{ source.name }}.
+            </div>
+        {% elif browse_region and collection_count < total_collection_count %}
+            <div class="alert alert-secondary" role="status">
+                Showing {{ collection_count }} of {{ total_collection_count }} collection{{ total_collection_count|pluralize }} with images in {{ browse_region }}.
+            </div>
+        {% endif %}
 
         <div class="row">
             {% for collection in collections %}
@@ -151,23 +155,25 @@
                                     <small class="text-muted">Available</small>
                                 </div>
                                 <div class="col-4">
-                                    <div class="h5 text-success mb-0">{{ collection.georeferenced_images }}</div>
+                                    <div class="h5 text-success mb-0">{{ collection.georeferenced_images|add:collection.will_not_georef_images }}</div>
                                     <small class="text-muted">Done</small>
                                 </div>
                             </div>
 
-                            {% if collection.total_images > 0 %}
-                                <div class="progress mb-3" style="height: 0.5em;">
-                                    {% widthratio collection.georeferenced_images collection.total_images 100 as collection_completion_percent %}
-                                    <div class="progress-bar bg-success"
-                                         style="width: {{ collection_completion_percent }}%"
-                                         title="{{ collection.georeferenced_images }} of {{ collection.total_images }} georeferenced">
+                            {% with georef_pool=collection.georeferenced_images|add:collection.pending_images %}
+                                {% if georef_pool > 0 %}
+                                    <div class="progress mb-3" style="height: 0.5em;">
+                                        {% widthratio collection.georeferenced_images georef_pool 100 as collection_completion_percent %}
+                                        <div class="progress-bar bg-success"
+                                             style="width: {{ collection_completion_percent }}%"
+                                             title="{{ collection.georeferenced_images }} of {{ georef_pool }} georeferenced">
+                                        </div>
                                     </div>
-                                </div>
-                                <small class="text-muted">
-                                    {{ collection_completion_percent }}% complete
-                                </small>
-                            {% endif %}
+                                    <small class="text-muted">
+                                        {{ collection_completion_percent }}% complete{% if collection.will_not_georef_images > 0 %} ({{ collection.will_not_georef_images }} skipped){% endif %}
+                                    </small>
+                                {% endif %}
+                            {% endwith %}
                         </div>
                         <div class="card-footer bg-body border-top-0">
                             <div class="d-flex justify-content-between">

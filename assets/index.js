@@ -9,9 +9,12 @@ import * as bootstrap from "bootstrap";
 // Import global component styles
 import "./styles/main.css";
 import "./styles/components/image-cards.css";
+import "./styles/components/user-avatar.css";
+import "./styles/components/avatar-stack.css";
 
 // Import global utilities
 import "./js/components/notifications.js";
+import { initRegionSelector } from "./js/components/region_selector";
 
 // Import Font Awesome core
 import { library, dom } from "@fortawesome/fontawesome-svg-core";
@@ -22,6 +25,7 @@ import {
   faArchive,
   faArrowDown,
   faArrowLeft,
+  faArrowRight,
   faArrowsAltH,
   faArrowsAltV,
   faArrowsLeftRight,
@@ -29,12 +33,14 @@ import {
   faBook,
   faBookOpen,
   faCalendar,
+  faCalendarDay,
   faCalendarDays,
   faChartBar,
   faChartLine,
   faChartPie,
   faCheck,
   faCheckCircle,
+  faCheckDouble,
   faChevronDown,
   faChevronLeft,
   faChevronRight,
@@ -42,6 +48,8 @@ import {
   faCircleXmark,
   faClock,
   faCloudUploadAlt,
+  faClone,
+  faCode,
   faCog,
   faComment,
   faCompass,
@@ -50,6 +58,8 @@ import {
   faDownload,
   faDrawPolygon,
   faEdit,
+  faEllipsisV,
+  faEraser,
   faExclamationCircle,
   faExclamationTriangle,
   faExpand,
@@ -61,9 +71,11 @@ import {
   faFolderOpen,
   faFont,
   faForward,
+  faGift,
   faGlobe,
   faGripVertical,
   faHeading,
+  faHeart,
   faHistory,
   faHome,
   faHourglass,
@@ -124,6 +136,7 @@ library.add(
   faArchive,
   faArrowDown,
   faArrowLeft,
+  faArrowRight,
   faArrowsAltH,
   faArrowsAltV,
   faArrowsLeftRight,
@@ -131,12 +144,14 @@ library.add(
   faBook,
   faBookOpen,
   faCalendar,
+  faCalendarDay,
   faCalendarDays,
   faChartBar,
   faChartLine,
   faChartPie,
   faCheck,
   faCheckCircle,
+  faCheckDouble,
   faChevronDown,
   faChevronLeft,
   faChevronRight,
@@ -144,6 +159,8 @@ library.add(
   faCircleXmark,
   faClock,
   faCloudUploadAlt,
+  faClone,
+  faCode,
   faCog,
   faComment,
   faCompass,
@@ -152,6 +169,8 @@ library.add(
   faDownload,
   faDrawPolygon,
   faEdit,
+  faEllipsisV,
+  faEraser,
   faExclamationCircle,
   faExclamationTriangle,
   faExpand,
@@ -163,9 +182,11 @@ library.add(
   faFolderOpen,
   faFont,
   faForward,
+  faGift,
   faGlobe,
   faGripVertical,
   faHeading,
+  faHeart,
   faHistory,
   faHome,
   faHourglass,
@@ -230,6 +251,10 @@ window.bootstrap = bootstrap;
 // Make Alpine globally available for page scripts to register components
 window.Alpine = Alpine;
 
+// Register the navbar region selector — must run after the window.Alpine
+// assignment above and before Alpine.start() below.
+initRegionSelector();
+
 /**
  * Global CSRF token utility - available throughout the app
  */
@@ -263,6 +288,12 @@ window.getCsrfToken = function () {
 // 3. DOMContentLoaded fires and Alpine.start() initializes all components
 document.addEventListener("DOMContentLoaded", () => {
   Alpine.start();
+
+  // Bootstrap tooltips are opt-in; enable them for server-rendered markup
+  // that asks with data-bs-toggle="tooltip" (e.g. the avatar stack partial)
+  document.querySelectorAll('[data-bs-toggle="tooltip"]').forEach((el) => {
+    bootstrap.Tooltip.getOrCreateInstance(el);
+  });
 });
 
 console.log("Vite bundle loaded with Alpine.js, Bootstrap, and Font Awesome");
